@@ -101,3 +101,9 @@ def test_browser_writes_are_same_origin_by_default(demo):
     assert "access-control-allow-origin" not in demo.get("/", headers=bad).headers
     assert demo.post("/chat", headers={"Origin": "http://testserver"},
                      json={"message": "你好"}).status_code == 200
+
+
+def test_local_host_boundary(demo):
+    assert demo.get("/health", headers={"Host": "unrelated.example"}).status_code == 403
+    assert demo.get("/health", headers={"Host": "127.0.0.1:8000"}).status_code == 200
+    assert demo.post("/chat", headers={"Origin": "null"}, json={"message":"你好"}).status_code == 403

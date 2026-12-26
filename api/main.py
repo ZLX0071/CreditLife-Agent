@@ -277,6 +277,15 @@ app.add_middleware(
 @app.middleware("http")
 async def restrict_browser_writes(request, call_next):
     # Multipart forms can reach the server without a browser preflight.
+    if app.state.local:
+        allowed = {"localhost", "127.0.0.1", "::1"}
+        if request.client and request.client.host == "testclient":
+            allowed.add("testserver")
+        try:
+            if request.url.hostname not in allowed:
+                return Response(status_code=403)
+        except ValueError:
+            return Response(status_code=400)
     origin = request.headers.get("origin")
     if (origin and request.method not in {"GET", "HEAD", "OPTIONS"}
             and origin != f"{request.url.scheme}://{request.url.netloc}"
