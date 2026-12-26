@@ -83,3 +83,13 @@ def test_local_gateway_is_authenticated_and_ephemeral(monkeypatch):
         headers = {"X-API-Key": "fake-local"}
         assert client.post("/search?query=还款", headers=headers).is_success
         assert client.post("/eval/run", json={"save_baseline": True}, headers=headers).status_code == 400
+
+
+def test_bearer_gateway(monkeypatch):
+    from api.main import _anthropic_cfg
+    from anthropic import AsyncAnthropic
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "test-token")
+    client = AsyncAnthropic(api_key=_anthropic_cfg()["api_key"])
+    assert client.auth_headers.get("Authorization") == "Bearer test-token"
+    assert "X-Api-Key" not in client.auth_headers

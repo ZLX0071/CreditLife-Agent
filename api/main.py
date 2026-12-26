@@ -78,9 +78,12 @@ RUN_CANCELLATIONS = Counter(
 )
 
 def _anthropic_cfg() -> Dict[str, Any]:
-    key = os.getenv("ANTHROPIC_API_KEY", "")
-    if not key:
-        raise RuntimeError("未设置 ANTHROPIC_API_KEY")
+    key = os.getenv("ANTHROPIC_API_KEY")
+    # Without an API key the SDK reads ANTHROPIC_AUTH_TOKEN for Bearer gateways.
+    if not key and not os.getenv("ANTHROPIC_AUTH_TOKEN", "").strip():
+        raise RuntimeError("未设置 ANTHROPIC_API_KEY 或 ANTHROPIC_AUTH_TOKEN")
+    if key == "":
+        raise RuntimeError("使用 Bearer 认证时请移除空的 ANTHROPIC_API_KEY")
     cfg: Dict[str, Any] = {
         "api_key":  key,
         "model":    os.getenv("ANTHROPIC_MODEL", DEFAULT_MODEL).strip(),
