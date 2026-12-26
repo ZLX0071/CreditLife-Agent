@@ -264,14 +264,25 @@ app = FastAPI(
 
 app.state.offline = app.state.local = False
 
-# CORS 来源由环境决定：默认放开便于本地演示，生产必须配置为明确域名列表。
-_cors_origins = [o.strip() for o in os.getenv("CREDITLIFE_CORS_ORIGINS", "*").split(",") if o.strip()]
+# CORS 来源由环境决定：同源工作台无需配置。跨域前端须显式加入白名单。
+_cors_origins = [o.strip() for o in os.getenv("CREDITLIFE_CORS_ORIGINS", "").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_cors_origins or ["*"],
+    allow_origins=_cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def restrict_browser_writes(request, call_next):
+    # Multipart forms can reach the server without a browser preflight.
+    origin = request.headers.get("origin")
+    if (origin and request.method not in {"GET", "HEAD", "OPTIONS"}
+            and origin != f"{request.url.scheme}://{request.url.netloc}"
+            and origin not in _cors_origins and "*" not in _cors_origins):
+        return Response(status_code=403)
+    return await call_next(request)
 
 
 # ── 请求/响应模型 ─────────────────────────────────────────────────────────────

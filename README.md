@@ -20,7 +20,7 @@ python3.11 -m venv .venv
 CREDITLIFE_OFFLINE=1 .venv/bin/python -m uvicorn api.main:app --host 127.0.0.1 --port 18761
 ```
 
-打开 [信贷工作台](http://127.0.0.1:18761/)，右上角确认“离线模拟”。仅输入测试数据。会话、工单与导入的知识在进程退出时清空。配置了 `CREDITLIFE_API_KEY` 时点击右上角填写。旧版入口为 `/legacy`。在线部署仍需完整 `requirements.txt` 和既有外部服务配置。
+打开 [信贷工作台](http://127.0.0.1:18761/)，右上角确认“离线模拟”。仅输入测试数据。会话、工单与导入的知识在进程退出时清空。配置了 `CREDITLIFE_API_KEY` 时点击右上角填写。浏览器默认只允许同源读写。独立前端须在 CREDITLIFE_CORS_ORIGINS 中列出完整来源（协议、主机与端口）。旧版入口为 `/legacy`。在线部署仍需完整 `requirements.txt` 和既有外部服务配置。
 
 运行 `.venv/bin/python -m scripts.eval_offline` 复测本地规则。离线模式摘录演示资料，人工接管只创建本地记录，评测不使用模型裁判。详见 [本轮审查与验证](REVIEW.md)。
 

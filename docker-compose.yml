@@ -91,7 +91,7 @@ services:
       # 运行时持久层与访问控制
       - CREDITLIFE_RUNTIME_DB=/app/data/runtime/runtime.db
       - CREDITLIFE_API_KEY=${CREDITLIFE_API_KEY:-}
-      - CREDITLIFE_CORS_ORIGINS=${CREDITLIFE_CORS_ORIGINS:-*}
+      - CREDITLIFE_CORS_ORIGINS=${CREDITLIFE_CORS_ORIGINS:-}
     volumes:
       - ./data/chroma:/app/data/chroma
       - ./data/eval:/app/data/eval

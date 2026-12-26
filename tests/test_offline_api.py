@@ -93,3 +93,11 @@ def test_bearer_gateway(monkeypatch):
     client = AsyncAnthropic(api_key=_anthropic_cfg()["api_key"])
     assert client.auth_headers.get("Authorization") == "Bearer test-token"
     assert "X-Api-Key" not in client.auth_headers
+
+
+def test_browser_writes_are_same_origin_by_default(demo):
+    bad = {"Origin": "https://unrelated.example"}
+    assert demo.post("/chat", headers=bad, data={"message": "你好"}).status_code == 403
+    assert "access-control-allow-origin" not in demo.get("/", headers=bad).headers
+    assert demo.post("/chat", headers={"Origin": "http://testserver"},
+                     json={"message": "你好"}).status_code == 200
