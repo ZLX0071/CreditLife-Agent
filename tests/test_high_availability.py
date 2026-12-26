@@ -273,6 +273,12 @@ def test_failover(cluster, tmp_path, monkeypatch):
 
     with ThreadPoolExecutor(2) as pool:
         assert sorted(pool.map(claim, zip([a, b], agents))) == [200, 409]
+    visibility = [b.get(transcript, headers=agent, params={"ticket_id": response.json()["ticket_id"]})
+                  for agent in agents]
+    assert sorted(r.status_code for r in visibility) == [200, 403]
+    assert "测试转人工" in next(r for r in visibility if r.is_success).text
+    for question in ["查妹妹本月应还"] + ["分期一般怎么算"] * 4:
+        assert a.post("/chat", headers=alice, json={"message": question, "conv_id": "challenge"}).is_success
     doc = {"documents": [{"title": "紫鹭专属", "content": "紫鹭专属规则"}]}
     assert a.post("/knowledge/add", headers=admin, json=doc).is_success
     query = "/search?query=紫鹭专属"
@@ -327,6 +333,10 @@ def test_failover(cluster, tmp_path, monkeypatch):
     assert c.post(query, headers=admin).json()["results"]
     assert "北区历史" in c.get(transcript, headers=alice).text
     assert c.get(transcript, headers=another_login).status_code == 403
+    blocked = c.post("/chat", headers=alice, json={"conv_id": "challenge", "message": "上月交易呢"}).json()
+    assert "本人" in blocked["response"] and not blocked["sources"]
+    own = c.post("/chat", headers=alice, json={"conv_id": "challenge", "message": "我自己的上月交易呢"}).json()
+    assert "书店" in own["response"]
     assert c.post("/chat", headers=alice, json={"conv_id": "shared", "message": "你好"}).is_success
 
 

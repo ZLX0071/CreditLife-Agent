@@ -25,7 +25,7 @@ def detail_for(topic, message):
         return "declined"
     if topic == "loan" and re.search("证件|证明|身份证|材料|用途", message) and not re.search("进度|何时|多久|到账|结果|放款", message):
         return ""
-    if topic == "loan" and re.search("进度|到哪|多久|到账|结果|交完|几时|放款|补交|记录|查到|提交后", message):
+    if topic == "loan" and re.search("进度|哪一步|哪个环节|什么阶段|到哪|多久|到账|结果|交完|几时|放款|补交|记录|查到|提交后", message):
         return "progress"
     return ""
 

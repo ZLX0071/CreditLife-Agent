@@ -88,7 +88,7 @@ _LOCATION = re.compile(r"商家|店名|商户|哪家|哪儿|哪里|在哪|地点
 _BALANCE = re.compile(r"交易|消费|商户|欠|还清|结清|还完|还款日|入账|买书|书店|应还|要还|得还|未还|到期|截止|几号|哪天|多少|总额")
 _APPLICATION = re.compile(r"贷款|消费贷|借款|借.{0,4}钱")
 _LOAN_FACT = re.compile(
-    r"受理|批了|通过了|申请|办理|材料|资料|证明|补件|补交|补充|提交|上传|证件|身份证|工资|用途|记录|复核|复审|"
+    r"哪一步|哪个环节|什么阶段|受理|批了|通过了|申请|办理|材料|资料|证明|补件|补交|补充|提交|上传|证件|身份证|工资|用途|记录|复核|复审|"
     r"交完|审核|审批|结果|多久|几时|进度|到账|到哪|获批|放款|被拒|没批|未通过|没有通过|没通过|驳回|拒绝|手续|准备|没过")
 _COLLECTION = re.compile(
     r"逾期|超期|还款压力|无力偿还|协商分期|(?:晚|迟|拖).{0,8}(?:记录|征信|报送)|还不上|还不起|"
@@ -115,11 +115,13 @@ def resolve(message, history=None):
     prior = state.topic
     if prior == "installment" and re.search("贷款|房贷|车贷|消费贷|还贷", text):
         return Turn(clarify="请确认贷款产品和具体问题。信用卡分期规则不能用于贷款试算。")
-    if re.search(r"(?:分期|本金).{0,16}(?:每期|办了|办理|办吧|问价|生效|几次|多少次|收多少|能分|总共|总计|最后|首笔|费用多少)|"
+    if re.search(r"(?:分期|本金).{0,16}(?:期数|档位|几档|手续费|费率|每期|办了|办理|办吧|问价|生效|几次|多少次|收多少|能分|总共|总计|最后|首笔|费用多少)|"
                  r"(?:拆|分|摊|可选|支持|能做)(?:成|为)?(?:多少|几)期|"
                  r"(?:分期|拆|分成|摊成).{0,6}(?:几期|多少期)|(?:本金|分期).{0,10}(?:尾差|首期|末期)|"
                  r"分期.{0,14}(试算|计划|提前|结清|\d)|\d+.{0,5}分期|(?:分成?|拆成?|摊成?)\d+期|"
                  r"\d+期.{0,5}(还款|费用|手续费)|\d+(?:元|块).{0,8}\d+期", text):
+        if detail_for("installment", text):
+            return Turn("installment", text)
         blocked = state.blocked and not re.search(r"(?<![\d.])328(?:\.0{1,2})?(?:元|块|分)", text)
         if prior == "installment" and state.term and not re.search(r"\d+期|几期|多少期|几次|多少次", text):
             return Turn(prior, text + "分" + state.term + "期", inherited=True)
@@ -134,7 +136,8 @@ def resolve(message, history=None):
         return Turn(clarify="请确认要核对本月还是上月的交易商户。")
     if ((_MONTH.search(text) and (_CARD.search(text) or _BALANCE.search(text))
          and not re.search(r"贷款|分期|车贷|房贷", text))
-            or (re.search("信用卡|账单|卡上|还款日", text) and re.search("哪天|几号|还多少|欠多少|还款日|应还", text) and not re.search(r"贷款|车贷|房贷|分期", text))
+            or (re.search("信用卡|账单|卡上|还款日|(?:本人|自己|我|名下)的?(?:这张|那张)?卡", text)
+                and re.search("哪天|几号|还多少|欠多少|还款日|应还|什么时候还|最晚.*还", text) and not re.search(r"贷款|车贷|房贷|分期", text))
             or re.search(r"(?:卡上|账单|入账).{0,8}(?:两笔|一模一样|同额)|预授权|(?:信用卡|额度|钱).{0,10}(被占住|被占用)", text)):
         return Turn("bill", text)
     if prior and not re.search(r"车贷|房贷|房租|保险", text):

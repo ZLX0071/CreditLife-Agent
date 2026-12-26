@@ -88,3 +88,19 @@ def test_redemption_quotes_published_rules_not_an_exchange_rate(users):
     result = chat(users)("信用卡积分能兑几杯咖啡")
     assert "兑换页面" in result["response"] and "官方" in result["response"]
     assert result["sources"][0]["title"] == "points_and_benefits"
+
+
+def test_negated_proxy_then_owner_and_switch(users):
+    send = chat(users)
+    assert "本人" in send("帮同学查本期账单")["response"]
+    assert "25 日" in send("不再替同学查询了，只看我自己的卡最晚哪天还")["response"]
+    assert "申请页" in send("贷款审批到哪个环节了")["response"]
+    assert "0.5%" in send("账单分期费率有几档")["response"]
+    assert "本人" in send("不用替同学查了，查我和她本月的账单")["response"]
+
+
+def test_unsupported_principal_does_not_block_public_payoff_rules(users):
+    send = chat(users)
+    assert "仅支持" in send("本金八百元分三期")["response"]
+    assert "剩余本金" in send("提前结清分期剩下的手续费呢")["response"]
+    assert "仅支持" in send("如果改为六期呢")["response"]
