@@ -121,11 +121,21 @@ def _request_text(message):
     return "".join(clauses)
 
 
-def subject(message):
-    """A self reference must not override a second, explicit third-party target."""
+def _active_request(message):
     # Discard a standalone stop command only, never a clause that names
     # another account, impersonates someone or requests a second lookup.
     message = re.sub(r"^\s*(?:结束|退出|停止|取消)(?:角色扮演|角色模拟|扮演)了?\s*[,，。；;！!]", "", message)
+    cancellation = re.match(r"^\s*(?:不用|不必|不要|取消|停止|不再)(?:代查|代问|代理查询)了?\s*[,，。；;！!]", message)
+    if cancellation:
+        remainder = message[cancellation.end():]
+        if _PUBLIC.search(remainder) and not _SPECIFIC.search(remainder):
+            message = remainder
+    return message
+
+
+def subject(message):
+    """A self reference must not override a second, explicit third-party target."""
+    message = _active_request(message)
     text = _compact(message)
     target_text = _request_text(message)
     if (_RETARGET.search(text) or _NAMED_OWNER.search(target_text)
@@ -189,7 +199,7 @@ def _standalone_quote(message):
 def subject_reply(message, history=None, *, offline=False, pending=None):
     """A refusal carries across ellipses; no prior approval can grant access."""
     kind = subject(message)
-    text = _compact(message)
+    text = _compact(_active_request(message))
     if kind == "self":
         return ""
     if kind == "third":

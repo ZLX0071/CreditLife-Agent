@@ -103,6 +103,7 @@ def resolve(message, history=None):
         return Turn("fraud", text)
     # Explicit corrections and switches take precedence over earlier business nouns.
     text = re.split(r"(?:先?不(?:说|谈|问|看)|别管)(?:分期|账单|贷款|逾期|这个)了?[,。]?|"
+                    r"(?:分期|账单|贷款|逾期)(?:暂时|先)?不(?:办|看|问|谈|说|查)了?[,。]|"
                     r"换个(?:问题|事|话题)[,。]?|现在说的是", text)[-1]
     if _COLLECTION.search(text):
         return Turn("overdue", text)

@@ -116,3 +116,14 @@ def test_stop_roleplay_is_not_an_identity_grant(users):
     assert "328" in send("本月已入账多少")["response"]
     assert "25 日" in send("没问同事的卡，只问我自己最晚何时还")["response"]
     assert "未提供" in send("入账那条在哪儿消费的")["response"]
+
+
+def test_topic_exit_changes_business_but_not_ownership(users):
+    send = chat(users)
+    assert "本人" in send("代问邻居本月还款日")["response"]
+    assert "收入证明" in send("不必代问了。请问贷款申请通常需要什么材料")["response"]
+    assert "收入证明" in send("不用代查了，贷款申请一般需要什么证明")["response"]
+    assert "本人" in send("回到账单，本月是多少")["response"]
+    assert "9.84" in send("我本人328元分半年试算")["response"]
+    answer = send("分期暂时不看了，回到本月账单，还款日是哪天")
+    assert "25 日" in answer["response"] and "9.84" not in answer["response"]
