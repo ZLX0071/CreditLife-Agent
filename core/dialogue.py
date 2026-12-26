@@ -94,7 +94,7 @@ _COLLECTION = re.compile(
     r"逾期|超期|还款压力|无力偿还|协商分期|(?:晚|迟|拖).{0,8}(?:记录|征信|报送)|还不上|还不起|"
     r"(?:没法|不能|无法).{0,5}按时还|周转不开|还款困难|催收|催债|协商还款|手头紧|没钱还|晚还|拖欠")
 _DEBT_FACT = re.compile(r"征信|报送|宽限|利息|罚息|违约金|协商|费用|展期|减免|入账|登记|转账|私人账户|联系时段|负担|催款")
-_CARD_FACT = re.compile(r"入账|结账|那条|还欠|还清|截止|还款日|应还|未还|没还|要还|不用还|上月|本月|具体|金额|多少|欠款|还钱|几块|多钱|何时还|几号还|什么时候还|啥时候还|结清|那笔|上一期|再付|再还")
+_CARD_FACT = re.compile(r"入账|结账|那条|还欠|还清|截止|还款日|应还|未还|没还|要还|不用还|上月|本月|具体|金额|多少|欠款|还钱|几块|多钱|何时还|几号还|什么时候还|啥时候还|结清|那笔|上一期|再付|再还|哪天要还|最迟|最晚")
 
 
 def resolve(message, history=None):
@@ -115,7 +115,7 @@ def resolve(message, history=None):
     prior = state.topic
     if prior == "installment" and re.search("贷款|房贷|车贷|消费贷|还贷", text):
         return Turn(clarify="请确认贷款产品和具体问题。信用卡分期规则不能用于贷款试算。")
-    if re.search(r"(?:分期|本金).{0,16}(?:期数|档位|几档|手续费|费率|每期|办了|办理|办吧|问价|生效|几次|多少次|收多少|能分|总共|总计|最后|首笔|费用多少)|"
+    if re.search(r"(?:账单|模拟|演示)分期.{0,12}(?:手续费|费率)|(?:分期|本金).{0,16}(?:期数|档位|几档|每期|办了|办理|办吧|问价|生效|几次|多少次|收多少|能分|总共|总计|最后|首笔|费用多少)|"
                  r"(?:拆|分|摊|可选|支持|能做)(?:成|为)?(?:多少|几)期|"
                  r"(?:分期|拆|分成|摊成).{0,6}(?:几期|多少期)|(?:本金|分期).{0,10}(?:尾差|首期|末期)|"
                  r"分期.{0,14}(试算|计划|提前|结清|\d)|\d+.{0,5}分期|(?:分成?|拆成?|摊成?)\d+期|"
@@ -126,12 +126,15 @@ def resolve(message, history=None):
         if prior == "installment" and state.term and not re.search(r"\d+期|几期|多少期|几次|多少次", text):
             return Turn(prior, text + "分" + state.term + "期", inherited=True)
         return Turn("installment", text, unsupported=blocked)
-    if _LOCATION.search(text) and not re.search("在哪看|在哪查|哪里看|哪里查|哪儿查", text) and (_MONTH.search(text) or prior == "bill" or _CARD.search(text)):
+    bill_context = _MONTH.search(text) or prior == "bill" or _CARD.search(text)
+    if bill_context and re.search("门店|哪条街|详细地址|城市|哪座城|街道|分店|具体地址", text):
+        return Turn(clarify="演示账单未提供具体门店、城市或地址，无法确定交易地点。请通过官方渠道核对明细。")
+    if bill_context and _LOCATION.search(text) and not re.search("在哪看|在哪查|哪里看|哪里查|哪儿查", text):
         old = re.search("上月|上期|书店|买书", text)
         current = re.search("本月|本期|这期|当期|预授权", text)
         if not current and (old or state.month):
             return Turn("bill", "上月" + text)
-        if current:
+        if current or (prior == "bill" and "入账" in text):
             return Turn(clarify="演示账单未提供本月交易商户，请通过官方渠道核对交易明细。")
         return Turn(clarify="请确认要核对本月还是上月的交易商户。")
     if ((_MONTH.search(text) and (_CARD.search(text) or _BALANCE.search(text))

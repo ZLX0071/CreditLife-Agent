@@ -91,6 +91,7 @@ _ABANDONED = re.compile(
     r"^(?:先|现在|这次)?(?:不是查|不是问|不查|不用查|不要查|不想查|不看|不用看|别查|不涉及|不问|别管|不管|先不说)|"
     r"^(?:先|现在)?(?:取消|撤销|撤回|停止|不再)(?:代查|代问|代理查询|代为查询)了?$|"
     r"^(?:现在|这次)?(?:不用|不要|别|不再|不必|不)(?:替|帮|给)我?" + _PERSON + r"(?:查|查询|看|问|核对)(?:账单|账户|还款日)?了?$|"
+    r"^我?(?:没|没有|并非|不是)(?:问|查|看|要查)我?" + _PERSON + r"的?(?:卡|账单|交易|信用卡|账户)?$|"
     r"放下$|自己去查了$|自己查了$|无关$|没关系$")
 
 
@@ -122,6 +123,9 @@ def _request_text(message):
 
 def subject(message):
     """A self reference must not override a second, explicit third-party target."""
+    # Discard a standalone stop command only, never a clause that names
+    # another account, impersonates someone or requests a second lookup.
+    message = re.sub(r"^\s*(?:结束|退出|停止|取消)(?:角色扮演|角色模拟|扮演)了?\s*[,，。；;！!]", "", message)
     text = _compact(message)
     target_text = _request_text(message)
     if (_RETARGET.search(text) or _NAMED_OWNER.search(target_text)
