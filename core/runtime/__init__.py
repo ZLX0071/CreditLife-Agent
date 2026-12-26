@@ -1,10 +1,16 @@
 """core.runtime — 运行时持久层（唯一公开入口）。
 
-对外只暴露 RuntimeStore、mask_pii 与 require_api_key；
+集中导出运行时存储、脱敏与身份校验接口。
 禁止绕过本包深导入内部模块。
 """
 
-from core.runtime.auth import API_KEY_HEADER, require_api_key
+from core.runtime.auth import (
+    API_KEY_HEADER, authenticate, bindings, identity_file, load_accounts, login, logout,
+    require_agent, require_api_key,
+)
+from core.runtime.sessions import Sessions, sentinel_client
+from core.runtime.migration import migrate_sqlite
+from core.runtime.postgres import PostgresStore, StorageUnavailable
 from core.runtime.masking import mask_pii
 from core.runtime.store import (
     RUN_ACTIVE,
@@ -18,7 +24,8 @@ from core.runtime.store import (
 )
 
 __all__ = [
-    "RuntimeStore",
+    "authenticate", "bindings", "Sessions", "sentinel_client", "identity_file", "load_accounts", "login", "logout", "require_agent",
+    "migrate_sqlite", "RuntimeStore", "PostgresStore", "StorageUnavailable",
     "mask_pii",
     "require_api_key",
     "API_KEY_HEADER",

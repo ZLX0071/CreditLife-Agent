@@ -19,7 +19,14 @@ jobs:
       - name: 安装依赖
         run: pip install -r requirements.txt
 
-      - name: 单元测试（不依赖外部服务与真实 LLM）
+      - name: 安装回环集成测试使用的 Redis 与 PostgreSQL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y redis-server postgresql
+          echo "TEST_PG_BIN=$(pg_config --bindir)" >> "$GITHUB_ENV"
+          command -v redis-server
+
+      - name: 单元与本机双进程测试（不调用真实模型）
         env:
           ANTHROPIC_API_KEY: test-key-not-real
         run: pytest tests -q

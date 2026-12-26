@@ -93,3 +93,33 @@ main{width:93%}.bar{height:70px}h1,h2{font-size:21px}.grid{display:block}aside{m
 #filters input{grid-area:1/1/2/4}
 #queue button{padding:9px 11px;margin-right:6px}
 }
+
+.locked header,.locked main{visibility:hidden}
+.locked{background:#12363e}
+dialog{width:400px;padding:32px}
+dialog::backdrop{background:radial-gradient(ellipse at 30% 0,#22625f,transparent 70%)}
+#signin h2{margin-top:12px}
+#signin label{display:block;font-size:14px;font-weight:600;margin:25px 0 6px}
+#signin button{width:100%;margin:12px 0}
+#failure{color:#9b3421;margin:6px 0}
+.personal{display:block;max-width:900px;margin:auto}
+.owner{margin:14px 0;color:var(--teal);font-size:14px}
+#queue .notice{background:#fff4dc;padding:12px;border-radius:10px;color:#784417}
+#queue [data-action=claim]{color:var(--teal);border-color:var(--teal)}
+#settings{max-width:48%;overflow:hidden;text-overflow:ellipsis}
+@media(max-width:600px){#settings{font-size:11px;padding:7px}dialog{padding:24px}}
+#updates{width:100%;background:#e1f4ef;color:#07675d;margin:0 0 14px}
+
+#tenant{color:var(--muted);font-size:13px;padding-top:14px;overflow-wrap:anywhere}
+.bar{height:76px}
+#auditFilter{display:flex;gap:10px;margin:16px 0;flex-wrap:wrap}
+#auditFilter input{flex:1 1 170px}
+#auditFilter select{background:white;border:1px solid var(--line);border-radius:10px;padding:10px;color:inherit}
+.auditRow{display:grid;grid-template-columns:1fr 1fr 2fr 1.3fr;gap:10px;align-items:center;border-top:1px solid var(--line);padding:12px 0;font-size:14px}
+.auditRow .warning{color:#963d19}
+@media(max-width:840px){
+.auditRow{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+.auditRow :nth-child(even){text-align:right}
+.bar{height:62px}
+#chat{height:max(530px,calc(100dvh - 212px))}
+}

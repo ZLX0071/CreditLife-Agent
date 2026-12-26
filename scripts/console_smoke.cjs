@@ -1,7 +1,86 @@
 // Run only against an isolated local demo. No production writes.
 const {chromium}=require('playwright')
 const assert=require('node:assert/strict')
-const origin='http://127.0.0.1:'+Number(process.env.CONSOLE_PORT||18761)
+const crypto=require('node:crypto')
+const fs=require('node:fs')
+const {spawn}=require('node:child_process')
+const codes={},accounts={}
+for(const [name,role] of Object.entries({admin:'admin',alice:'customer',sam:'agent',kim:'agent',observer:'agent',south:'agent'})){
+  codes[name]=crypto.randomBytes(32).toString('hex')
+  accounts[name]={role,tenant:name==='south'?'south':'north',digest:crypto.createHash('sha256').update(codes[name]).digest('hex')}
+}
+accounts.observer.permissions=[]
+const origin='http://127.0.0.1:'+Number(process.env.CONSOLE_PORT||18779)
+async function signIn(p,name){
+  await p.fill('#code',codes[name])
+  await p.click('#signin button')
+  await p.locator('#settings',{hasText:name}).waitFor()
+}
+async function collaboration(browser,width){
+  const pages=[]
+  const errors=[]
+  for(const name of ['alice','sam','kim','observer','south']){
+    const p=await browser.newPage({viewport:{width,height:900}})
+    pages.push(p)
+    p.setDefaultTimeout(4500)
+    p.on('pageerror',err=>errors.push(err.message))
+    p.on('dialog',d=>d.accept())
+    await p.route('**/*',r=>new URL(r.request().url()).origin===origin?r.continue():r.abort())
+    await p.goto(origin)
+    if(name==='alice'){
+      await p.fill('#code','invalid')
+      await p.click('#signin button')
+      await p.getByText(/访问码无效/).waitFor()
+    }
+    await signIn(p,name)
+    await p.locator('#tenant',{hasText:name==='south'?'south':'north'}).waitFor()
+    if(name==='south')await p.getByText('暂无待处理工单').waitFor()
+    if(name==='observer'){
+      await p.locator('#queue article h3').waitFor()
+      assert.equal(await p.locator('#queue button,#queue input,#queue summary').count(),0)
+    }
+    if(name==='alice'){
+      assert.equal(await p.locator('nav button:visible').count(),1)
+      await p.fill('#compose textarea','转人工')
+      await p.click('#compose button')
+      await p.getByText(/已提交工单/).waitFor()
+      assert.equal(await p.locator('.bubble button').count(),0)
+    }
+  }
+  const [alice,sam,kim]=pages
+  const act=(p,action)=>p.click('[data-action='+action+']')
+  await kim.fill('#queue input','坐席乙的草稿')
+  await act(sam,'claim')
+  await sam.getByText(/我已领取/).waitFor()
+  await kim.bringToFront()
+  await kim.evaluate(()=>window.dispatchEvent(new Event('focus')))
+  await kim.locator('#updates').waitFor()
+  await act(kim,'revise')
+  await kim.getByText(/草稿已保留/).waitFor()
+  assert.equal(await kim.inputValue('#queue input'),'坐席乙的草稿')
+  assert(await kim.locator('#queue input').isEditable()===false)
+  await kim.screenshot({path:'.venv/conflict'+width+'.png',fullPage:true})
+  await act(sam,'release')
+  await sam.locator('[data-action=claim]').waitFor()
+  await kim.click('#updates')
+  await act(kim,'revise')
+  await kim.getByText('修订意见 · 坐席乙的草稿').waitFor()
+  await act(sam,'accept')
+  await sam.getByText(/工单已更新/).waitFor()
+  await act(sam,'accept')
+  await sam.getByText('暂无待处理工单').waitFor()
+  await act(kim,'reject')
+  await kim.getByText('处理坐席 · sam').waitFor()
+  assert.equal(await kim.locator('[data-action]').count(),0)
+  await alice.click('#settings')
+  await alice.locator('#code').waitFor()
+  assert.equal(await alice.locator('.bubble').count(),0)
+  for(const p of pages){
+    assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+    await p.close()
+  }
+  assert.deepEqual(errors,[])
+}
 async function run(){
   const browser=await chromium.launch({channel:'chrome'})
   try{
@@ -13,7 +92,9 @@ async function run(){
       p.setDefaultTimeout(4000)
       await p.route('**/*',r=>new URL(r.request().url()).origin===origin?r.continue():r.abort())
       await p.goto(origin)
-      await p.locator('#settings',{hasText:'离线模拟'}).waitFor()
+      await p.locator('#mode',{hasText:'离线模拟'}).waitFor()
+      await p.screenshot({path:'.venv/login'+width+'.png'})
+      await signIn(p,'admin')
       const click=s=>p.locator(s).first().click()
       const check=async()=>assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
       await check()
@@ -52,7 +133,7 @@ async function run(){
       assert(!(await p.innerText('#queue')).includes('13800000000'))
       await check()
       await p.screenshot({path:'.venv/handoff'+width+'.png',fullPage:true})
-      await click('#queue article > button:last-child')
+      await click('[data-action=reject]')
       await p.selectOption('#filters select','rejected')
       await p.getByText('P2 · 已关闭').waitFor()
       await p.fill('#filters input','查无此工单')
@@ -95,11 +176,41 @@ async function run(){
       await check()
       await click('nav button:last-child')
       await p.locator('#status h3').waitFor()
+      await p.fill('#auditFilter input','admin')
+      await p.selectOption('#auditFilter select','handoff.accepted')
+      await click('#auditFilter button')
+      await p.locator('.auditRow span',{hasText:'接管 · 200'}).first().waitFor()
+      await p.waitForFunction(()=>[...document.querySelectorAll('.auditRow')].every(r=>r.textContent.includes('接管 · 200')))
+      await p.screenshot({path:'.venv/audit'+width+'.png',fullPage:true})
+      await p.fill('#auditFilter input','no-such-actor')
+      await click('#auditFilter button')
+      await p.getByText('当前租户没有匹配的操作记录').waitFor()
       await check()
       assert.deepEqual(errors,[])
       await p.close()
-      console.log(width,'passed')
+      await collaboration(browser,width)
+      console.log(width,'admin + customer + two agents passed')
     }
   }finally{await browser.close()}
 }
-run().catch(e=>{console.error(e);process.exitCode=1})
+async function isolated(){
+  const dir=fs.mkdtempSync('.venv/console-')
+  const path=dir+'/test.json'
+  fs.writeFileSync(path,JSON.stringify(accounts))
+  const child=spawn('.venv/bin/python',['-m','uvicorn','api.main:app','--host','127.0.0.1','--port',new URL(origin).port,'--no-access-log'],{
+    env:{PATH:process.env.PATH,HOME:process.env.HOME,CREDITLIFE_OFFLINE:'1',CREDITLIFE_IDENTITIES_FILE:path},
+    stdio:['ignore','ignore','pipe']
+  })
+  try{
+    await new Promise((resolve,reject)=>{
+      child.once('error',reject)
+      child.once('exit',()=>reject(Error('Failed to start dedicated offline server')))
+      child.stderr.on('data',chunk=>{if(chunk.toString().includes('Uvicorn running on'))resolve()})
+    })
+    await run()
+  }finally{
+    child.kill()
+    fs.rmSync(dir,{recursive:true})
+  }
+}
+isolated().catch(e=>{console.error(e);process.exitCode=1})

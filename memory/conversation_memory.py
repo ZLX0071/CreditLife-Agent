@@ -11,6 +11,7 @@
   - 工作记忆超过阈值时自动压缩（LLM 摘要），防止 context 爆炸
   - 所有 Embedding 通过 Anthropic API 生成，无本地模型
 """
+import os
 import hashlib
 import asyncio
 import json
@@ -22,6 +23,8 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 import redis.asyncio as redis
+from redis.asyncio.sentinel import Sentinel
+from core.runtime import sentinel_client
 from anthropic import AsyncAnthropic
 
 from core.config import DEFAULT_MODEL
@@ -102,7 +105,11 @@ class MemoryManager:
         self._client = AsyncAnthropic(**kwargs)
         self._model  = model
 
-        self._redis = redis.from_url(redis_url, decode_responses=True)
+        self._sentinel = None
+        if os.getenv("CREDITLIFE_SENTINELS", "").strip():
+            self._sentinel, self._redis = sentinel_client(Sentinel)
+        else:
+            self._redis = redis.from_url(redis_url, decode_responses=True)
 
         import chromadb
         # ChromaDB：优先连接独立服务（docker compose 模式），连不上则降级为本地嵌入式
@@ -382,6 +389,9 @@ class MemoryManager:
     async def close(self) -> None:
         """关闭异步 Redis 连接。"""
         await self._redis.aclose()
+        if self._sentinel:
+            for node in self._sentinel.sentinels:
+                await node.aclose()
 
     @staticmethod
     def _wm_key(user_id: str, conv_id: str) -> str:

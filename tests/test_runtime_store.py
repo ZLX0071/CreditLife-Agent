@@ -240,3 +240,22 @@ def test_ticket_draft_entity_is_masked(store):
     tid = store.create_handoff(run_id="r", conv_id="c", user_id="u", kind="handoff", summary="待核实",
                                draft={"entities": {"phone": ["13800000000", 13800000000]}})
     assert store.get_handoff(tid)["draft"]["entities"]["phone"] == ["138****0000", "138****0000"]
+
+
+def test_restart_reconciliation_respects_other_process_active_lease(tmp_path):
+    path = str(tmp_path / "workers.db")
+    worker = RuntimeStore(path)
+    worker.create_run("live", "thread", "test")
+    token = worker.acquire_turn_lock("thread", "live")
+    restarted = RuntimeStore(path)
+    try:
+        assert restarted.reconcile_stale_runs(-1) == []
+        assert restarted.acquire_turn_lock("thread", "competing") is None
+        assert worker.heartbeat_turn_lock("thread", token, ttl_s=-1)
+        assert not worker.heartbeat_turn_lock("thread", token)
+        assert len(restarted.reconcile_stale_runs(-1)) == 1
+        assert restarted.get_run("live")["status"] == "cancelled"
+        assert restarted.acquire_turn_lock("thread", "competing")
+    finally:
+        restarted.close()
+        worker.close()

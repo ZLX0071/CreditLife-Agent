@@ -282,10 +282,60 @@ def test_api_key_dependency_blocks_unauthenticated_requests(monkeypatch):
     assert resp_ok.status_code == 503
 
 
-def test_api_key_unset_keeps_local_demo_open(monkeypatch):
+def test_api_key_unset_requires_individual_login(monkeypatch):
     monkeypatch.delenv("CREDITLIFE_API_KEY", raising=False)
     monkeypatch.setattr(api_main, "_orchestrator", None)
 
     client = TestClient(api_main.app)
-    assert client.post("/chat", json={"message": "你好"}).status_code == 503
+    assert client.post("/chat", json={"message": "你好"}).status_code == 401
     assert client.get("/health").status_code == 503  # 组件未装配，但未被鉴权拦截
+
+
+def test_memory_profile_and_fallback_are_chat_scoped(wired, monkeypatch):
+    reads, writes, profiles = [], [], []
+
+    class CapturingMemory(FakeMemory):
+        async def get_context(self, user_id, conv_id, query=""):
+            reads.append(user_id)
+            return await super().get_context(user_id, conv_id, query)
+
+        async def add_message(self, user_id, conv_id, role, content):
+            writes.append(user_id)
+
+        def update_profile(self, user_id, conv_id):
+            profiles.append(user_id)
+            return super().update_profile(user_id, conv_id)
+
+    monkeypatch.setattr(api_main, "_memory", CapturingMemory())
+    for chat_id in ["one", "two", "one"]:
+        asyncio.run(api_main.chat(ChatRequest(message="测试", user_id="alice", conv_id=chat_id)))
+    assert reads[0] == reads[2] != reads[1]
+    assert reads == profiles == writes[::2] == writes[1::2]
+
+
+def test_turn_rollback_after_ticket_insert(wired, monkeypatch):
+    wired.orch.escalated = True
+    insert = wired.store.create_handoff
+
+    def fail(**kwargs):
+        insert(**kwargs)
+        raise RuntimeError("simulated storage failure")
+
+    monkeypatch.setattr(wired.store, "create_handoff", fail)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(api_main.chat(ChatRequest(message="转人工", conv_id="rollback")))
+    assert exc.value.status_code == 500
+    assert [m["role"] for m in wired.store.list_messages("rollback")] == ["user"]
+    assert not wired.store.list_handoffs()
+    assert wired.store.list_runs("rollback")[0]["status"] == "failed"
+    assert not wired.store.active_lock("rollback")
+
+
+def test_cache_failure_after_commit(wired, monkeypatch):
+    async def fail(*args):
+        raise api_main.RedisError()
+
+    monkeypatch.setattr(api_main._memory, "add_message", fail)
+    response = asyncio.run(api_main.chat(ChatRequest(message="账单")))
+    assert wired.store.get_run(response.run_id)["status"] == "completed"
+    assert "run.failed" not in [e["type"] for e in wired.store.list_events(response.run_id)]

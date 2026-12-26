@@ -47,3 +47,12 @@ docs/面试问答手册.md
 docs/演示脚本.md
 
 /data/runtime.db*
+.env.*
+!.env.example
+accounts.json
+identities.json
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3-*
+dump.rdb

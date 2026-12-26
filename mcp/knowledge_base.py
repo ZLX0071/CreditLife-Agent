@@ -17,7 +17,9 @@ import json
 import logging
 import pathlib
 import re
+import sqlite3
 from collections import Counter
+from contextlib import closing
 from threading import Lock
 from typing import Any, Dict, List, Optional
 
@@ -40,6 +42,7 @@ class KnowledgeBase:
         chroma_host: str = "localhost",
         chroma_port: int = 8000,
         chroma_path: str = "./data/chroma",
+        tenant: str = "default",
     ):
         import chromadb
 
@@ -65,7 +68,7 @@ class KnowledgeBase:
         # 使用服务端时不传 embedding_function，让服务端处理
         # 本地模式时也不传，使用 ChromaDB 默认的（会触发模型下载）
         self._collection = self._client.get_or_create_collection(
-            name=self.COLLECTION_NAME,
+            name=self.COLLECTION_NAME if tenant == "default" else f"knowledge_{tenant}_docs",
             metadata={"description": "CreditLife RAG 知识库"},
         )
 
@@ -241,38 +244,61 @@ def _terms(text: str) -> set[str]:
 
 
 class OfflineKnowledgeBase(KnowledgeBase):
-    """小规模演示用内存索引。按标题替换，重启丢弃上传内容，不连接 Chroma。"""
+    """Local index with optional per-tenant SQLite overrides shared by workers."""
 
-    def __init__(self):
+    def __init__(self, db_path=None, *, store=None):
+        self._store = None
+        self._db = None
         self._lock = Lock()
         self._documents = {}
         self._load_default_docs()
 
-    def add_documents(self, documents: List[Dict[str, str]]) -> int:
-        updates = {}
-        for doc in documents:
-            title = doc["title"].strip()
-            chunks = self._chunk_text(doc["content"])
-            if title and chunks:
-                updates[title] = [
-                    (chunk, _terms(chunk), _terms(title + " " + chunk.splitlines()[0]))
-                    for chunk in chunks
-                ]
+        self._store = store
+        self._db = db_path
+        if self._db:
+            with closing(sqlite3.connect(self._db)) as conn:
+                conn.execute("CREATE TABLE IF NOT EXISTS local_docs(title TEXT PRIMARY KEY, content TEXT NOT NULL)")
+
+    def _snapshot(self):
         with self._lock:
-            self._documents.update(updates)
+            current = self._documents.copy()
+        if self._db:
+            with closing(sqlite3.connect(self._db)) as conn:
+                rows = conn.execute("SELECT title,content FROM local_docs ORDER BY title").fetchall()
+            for title, body in rows:
+                current[title] = self._index(title, body)
+        if self._store is not None:
+            for title, body in self._store.load_docs():
+                current[title] = self._index(title, body)
+        return current
+
+    def _index(self, title, body):
+        return [(chunk, _terms(chunk), _terms(title + " " + chunk.splitlines()[0]))
+                for chunk in self._chunk_text(body)]
+
+    def add_documents(self, documents: List[Dict[str, str]]) -> int:
+        docs = {d["title"].strip(): d["content"] for d in documents
+                if d["title"].strip() and d["content"].strip()}
+        updates = {title: self._index(title, content) for title, content in docs.items()}
+        if self._store is not None:
+            self._store.save_docs(docs)
+        elif self._db:
+            with closing(sqlite3.connect(self._db)) as conn, conn:
+                conn.executemany("INSERT OR REPLACE INTO local_docs VALUES(?,?)", docs.items())
+        else:
+            with self._lock:
+                self._documents.update(updates)
         return sum(map(len, updates.values()))
 
     @property
     def doc_count(self) -> int:
-        with self._lock:
-            return sum(map(len, self._documents.values()))
+        return sum(map(len, self._snapshot().values()))
 
     def search(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
         terms = _terms(query)
         if not terms or top_k <= 0:
             return []
-        with self._lock:
-            snapshot = list(self._documents.items())
+        snapshot = list(self._snapshot().items())
         # 降低“信用卡”等高频词对业务主题的干扰。仅统计本次查询词。
         frequency = Counter(term for _, chunks in snapshot for _, body, heading in chunks
                             for term in terms & (body | heading))

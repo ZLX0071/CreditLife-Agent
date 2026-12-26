@@ -1,7 +1,6 @@
 """测试公共装配。
 
-memory.conversation_memory 在模块顶层 import chromadb / redis，
-但 API 层测试只用 MsgRole 枚举、不会实例化 MemoryManager。
+离线安装包含 Redis 客户端，ChromaDB 仅完整服务需要。
 本地 Windows + Python 3.12 没有 chroma-hnswlib 预编译轮子，
 这里在缺失时注入空壳模块，避免为跑单测强装编译链；
 CI（ubuntu，安装完整 requirements.txt）不受影响。
@@ -11,6 +10,8 @@ from __future__ import annotations
 
 import sys
 import types
+
+import pytest
 
 
 def _stub_module(name: str, **attrs) -> None:
@@ -29,13 +30,14 @@ def _stub_module(name: str, **attrs) -> None:
 
 _stub_module("chromadb", PersistentClient=lambda *a, **k: None)
 
-if "redis" not in sys.modules:
-    try:
-        __import__("redis.asyncio")  # noqa: F401
-    except ImportError:
-        redis_module = types.ModuleType("redis")
-        asyncio_module = types.ModuleType("redis.asyncio")
-        asyncio_module.from_url = lambda *a, **k: None
-        redis_module.asyncio = asyncio_module
-        sys.modules["redis"] = redis_module
-        sys.modules["redis.asyncio"] = asyncio_module
+
+@pytest.fixture(autouse=True)
+def isolated_runtime_settings(monkeypatch, tmp_path):
+    """Never load the operator registry or connect tests to a configured Redis endpoint."""
+    monkeypatch.setenv("CREDITLIFE_IDENTITIES_FILE", str(tmp_path / "isolated.json"))
+    for key in ("CREDITLIFE_SENTINEL_MASTER", "CREDITLIFE_SESSION_NAMESPACE",
+                "CREDITLIFE_SENTINEL_USER", "CREDITLIFE_SENTINEL_PASSWORD",
+                "CREDITLIFE_SESSION_REDIS_USER", "CREDITLIFE_SESSION_REDIS_PASSWORD",
+                "CREDITLIFE_POSTGRES_DSN", "CREDITLIFE_SENTINELS", "CREDITLIFE_API_KEY", "CREDITLIFE_SESSION_REDIS_URL", "CREDITLIFE_SESSION_TTL",
+                "CREDITLIFE_STATE_DIR", "CREDITLIFE_RUNTIME_DB"):
+        monkeypatch.delenv(key, raising=False)

@@ -24,3 +24,4 @@ data/.DS_Store
 config/grafana/
 config/nginx/ssl/
 data/runtime.db*
+data/runtime/

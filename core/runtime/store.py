@@ -1,4 +1,4 @@
-"""SQLite 运行时持久层。
+"""运行时持久层（SQLite 和 PostgreSQL 共享业务规则）。
 
 设计原则（对齐生产级 Agent 平台的通用做法）：
   1. 内存不承载真相 —— 会话、运行、事件、工单、审计全部落库，进程重启可回放。
@@ -9,8 +9,7 @@
   4. 会话级 turn lock —— token + TTL，同一会话同一时刻只允许一个运行；
      进程崩溃后锁随 TTL 自动失效，不需要人工清理。
 
-SQLite 是单文件部署的演示口径；接口按可替换设计，切换 PostgreSQL 时
-只需替换 _tx/条件更新的方言，调用方不变。
+SQLite 使用写事务，PostgreSQL 使用行锁和受条件约束的写入。
 """
 
 from __future__ import annotations
@@ -42,6 +41,8 @@ _TICKET_DECISIONS = {
 }
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS revoked_sessions(token_hash TEXT PRIMARY KEY, expires_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS local_docs(title TEXT PRIMARY KEY, content TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS conversations (
     conv_id    TEXT PRIMARY KEY,
     user_id    TEXT NOT NULL,
@@ -133,13 +134,19 @@ def _masked_json(payload: Dict[str, Any]) -> str:
     return json.dumps(clean(payload), ensure_ascii=False)
 
 
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-
-
 class RuntimeStore:
     """线程安全的 SQLite 存储。所有公开方法可在 async 处理函数中直接调用
     （单次写入为微秒级本地事务）；切换远程数据库时改为 to_thread 包装。"""
+
+    _write_lock = ""
+    _match = "instr"
+    _event_return = ""
+
+    def _clock(self):
+        return datetime.now(timezone.utc)
+
+    def _now(self):
+        return self._clock().isoformat(timespec="milliseconds")
 
     def __init__(self, path: str):
         self._path = path
@@ -150,6 +157,15 @@ class RuntimeStore:
         if path != ":memory:":
             self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.executescript(_SCHEMA)
+        with self._tx() as conn:
+            if "actor" not in {r["name"] for r in conn.execute("PRAGMA table_info(audit_logs)")}:
+                conn.execute("ALTER TABLE audit_logs ADD COLUMN actor TEXT NOT NULL DEFAULT ''")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_logs(actor,id)")
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(handoff_tickets)")}
+            for name, spec in (("version", "INTEGER NOT NULL DEFAULT 0"),
+                               ("assignee", "TEXT"), ("lease_until", "TEXT"), ("revised_by", "TEXT")):
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE handoff_tickets ADD COLUMN {name} {spec}")
 
     def close(self) -> None:
         with self._lock:
@@ -159,6 +175,9 @@ class RuntimeStore:
     def _tx(self) -> Iterator[sqlite3.Connection]:
         """显式事务：业务行与审计行要么同时存在，要么都不存在。"""
         with self._lock:
+            if self._conn.in_transaction:
+                yield self._conn
+                return
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 yield self._conn
@@ -168,6 +187,46 @@ class RuntimeStore:
             self._conn.execute("COMMIT")
 
     # ── 会话与消息 ────────────────────────────────────────────────────────────
+
+    @contextmanager
+    def atomic(self):
+        """Group synchronous mutations. Do not await external work inside the block."""
+        with self._tx():
+            yield
+
+    def revoke_session(self, token_hash):
+        with self._tx() as db:
+            db.execute("DELETE FROM revoked_sessions WHERE expires_at < ?", (self._now(),))
+            until = (self._clock() + timedelta(hours=25)).isoformat(timespec="milliseconds")
+            db.execute("INSERT INTO revoked_sessions VALUES (?,?) ON CONFLICT DO NOTHING", (token_hash, until))
+
+    def is_revoked(self, token_hash):
+        return bool(self._conn.execute(
+            "SELECT 1 FROM revoked_sessions WHERE token_hash=?", (token_hash,)
+        ).fetchone())
+
+    def load_docs(self):
+        return [(r["title"], r["content"]) for r in self._conn.execute(
+            "SELECT title,content FROM local_docs ORDER BY title"
+        )]
+
+    def save_docs(self, docs):
+        with self._tx() as conn:
+            for title, content in sorted(docs.items()):
+                conn.execute("INSERT INTO local_docs(title,content) VALUES(?,?) "
+                             "ON CONFLICT(title) DO UPDATE SET content=excluded.content", (title, content))
+
+    def can_read_chat(self, conv_id: str, subject: str, role: str) -> bool:
+        if role == "admin":
+            return True
+        owner = self._conn.execute(
+            "SELECT user_id FROM conversations WHERE conv_id=?", (conv_id,)
+        ).fetchone()
+        if owner and owner["user_id"] == subject:
+            return True
+        return role == "agent" and bool(self._conn.execute(
+            "SELECT 1 FROM handoff_tickets WHERE conv_id=? LIMIT 1", (conv_id,)
+        ).fetchone())
 
     def claim_conversation(self, conv_id: str, user_id: str) -> bool:
         """Bind before loading any context. Legacy rows used an empty owner."""
@@ -183,16 +242,17 @@ class RuntimeStore:
                 (conv_id, user_id),
             ).fetchone():
                 return False
-            now = _now()
-            conn.execute(
+            now = self._now()
+            cursor = conn.execute(
                 "INSERT INTO conversations(conv_id,user_id,created_at,updated_at) VALUES(?,?,?,?) "
-                "ON CONFLICT(conv_id) DO UPDATE SET user_id=excluded.user_id",
+                "ON CONFLICT(conv_id) DO UPDATE SET user_id=excluded.user_id "
+                "WHERE conversations.user_id='' OR conversations.user_id=excluded.user_id",
                 (conv_id, user_id, now, now),
             )
-            return True
+            return cursor.rowcount == 1
 
     def append_message(self, conv_id: str, run_id: str, role: str, content: str) -> None:
-        now = _now()
+        now = self._now()
         with self._tx() as conn:
             conn.execute(
                 "INSERT INTO conversations(conv_id, user_id, created_at, updated_at) "
@@ -208,7 +268,7 @@ class RuntimeStore:
     def list_messages(self, conv_id: str, limit: int = 100, before_id: Optional[int] = None) -> List[Dict[str, Any]]:
         rows = self._conn.execute(
             "SELECT id, conv_id, run_id, role, content, created_at FROM messages "
-            "WHERE conv_id = ? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?",
+            "WHERE conv_id = ? AND (CAST(? AS BIGINT) IS NULL OR id < ?) ORDER BY id DESC LIMIT ?",
             (conv_id, before_id, before_id, max(1, min(limit, 500))),
         ).fetchall()
         return [dict(row) for row in reversed(rows)]
@@ -227,7 +287,7 @@ class RuntimeStore:
             conn.execute(
                 "INSERT INTO runs(run_id, conv_id, user_id, request_id, intent, status, created_at) "
                 "VALUES(?,?,?,?,?,?,?)",
-                (run_id, conv_id, user_id, request_id, intent, RUN_ACTIVE, _now()),
+                (run_id, conv_id, user_id, request_id, intent, RUN_ACTIVE, self._now()),
             )
 
     def finish_run(
@@ -245,7 +305,7 @@ class RuntimeStore:
         """
         assert status in (RUN_COMPLETED, RUN_FAILED, RUN_CANCELLED)
         sets = ["status = ?", "completed_at = ?"]
-        params: List[Any] = [status, _now()]
+        params: List[Any] = [status, self._now()]
         if escalated is not None:
             sets.append("escalated = ?")
             params.append(int(escalated))
@@ -260,32 +320,43 @@ class RuntimeStore:
             )
             return cursor.rowcount > 0
 
-    def get_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+    def get_run(self, run_id: str, *, lock=False) -> Optional[Dict[str, Any]]:
         row = self._conn.execute(
-            "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+            "SELECT * FROM runs WHERE run_id = ?" + (self._write_lock if lock else ""), (run_id,)
         ).fetchone()
-        return dict(row) if row else None
+        return self._run_dict(row) if row else None
+
+    @staticmethod
+    def _run_dict(row):
+        run = dict(row)
+        run.pop("rowid", None)
+        return run
 
     def list_runs(self, conv_id: str, limit: int = 50) -> List[Dict[str, Any]]:
         rows = self._conn.execute(
             "SELECT * FROM runs WHERE conv_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
             (conv_id, max(1, min(limit, 200))),
         ).fetchall()
-        return [dict(row) for row in rows]
+        return [self._run_dict(row) for row in rows]
 
-    def cancel_run(self, run_id: str, *, reason: str = "", actor: str = "agent-console") -> bool:
+    def cancel_run(self, run_id: str, *, reason: str = "", actor: str = "agent-console",
+                   only_if_unlocked: bool = False) -> bool:
         """人工/运维取消一次运行：条件更新 running → cancelled，审计同事务。
 
         与 finish_run 同一条规则：False 表示运行已终结（或不存在的对账竞争），
         调用方必须当作幂等 no-op 处理。
         """
-        now = _now()
+        now = self._now()
         with self._tx() as conn:
             row = conn.execute(
-                "SELECT conv_id, user_id FROM runs WHERE run_id = ? AND status = ?",
+                "SELECT conv_id, user_id FROM runs WHERE run_id = ? AND status = ?" + self._write_lock,
                 (run_id, RUN_ACTIVE),
             ).fetchone()
             if row is None:
+                return False
+            if only_if_unlocked and conn.execute(
+                "SELECT 1 FROM turn_locks WHERE run_id=? AND expires_at>?", (run_id, self._now())
+            ).fetchone():
                 return False
             conn.execute(
                 "UPDATE runs SET status = ?, completed_at = ? WHERE run_id = ? AND status = ?",
@@ -303,7 +374,7 @@ class RuntimeStore:
         """僵尸运行对账：进程在 create_run 与 finish_run 之间崩溃会留下永远
         running 的记录。启动时把超过 max_age 仍处 running 的运行归档为
         cancelled（cancel_run 的同事务审计同样生效），返回被归档的运行。"""
-        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=max_age_s)).isoformat(
+        cutoff = (self._clock() - timedelta(seconds=max_age_s)).isoformat(
             timespec="milliseconds"
         )
         rows = self._conn.execute(
@@ -312,7 +383,7 @@ class RuntimeStore:
         ).fetchall()
         reconciled = []
         for row in rows:
-            if self.cancel_run(row["run_id"], reason="reconcile_stale_on_startup", actor="system"):
+            if self.cancel_run(row["run_id"], reason="reconcile_stale_on_startup", actor="system", only_if_unlocked=True):
                 reconciled.append(dict(row))
         return reconciled
 
@@ -321,10 +392,10 @@ class RuntimeStore:
     def append_event(self, run_id: str, event_type: str, payload: Dict[str, Any]) -> int:
         with self._tx() as conn:
             cursor = conn.execute(
-                "INSERT INTO run_events(run_id, type, payload, created_at) VALUES(?,?,?,?)",
-                (run_id, event_type, _masked_json(payload), _now()),
+                "INSERT INTO run_events(run_id, type, payload, created_at) VALUES(?,?,?,?)" + self._event_return,
+                (run_id, event_type, _masked_json(payload), self._now()),
             )
-            return int(cursor.lastrowid)
+            return int(cursor.fetchone()["id"] if self._event_return else cursor.lastrowid)
 
     def list_events(self, run_id: str, after_seq: int = 0) -> List[Dict[str, Any]]:
         """按 seq 回放事件；断线客户端带上已消费的 seq 即可增量续读。"""
@@ -363,7 +434,7 @@ class RuntimeStore:
         返回 None 表示锁被其它运行持有且未过期，调用方应返回 409。
         锁不主动释放时随 TTL 自动失效，进程崩溃不会造成死锁。
         """
-        now = datetime.now(timezone.utc)
+        now = self._clock()
         existing = self._conn.execute(
             "SELECT run_id, token, expires_at FROM turn_locks WHERE conv_id = ?",
             (conv_id,),
@@ -380,23 +451,26 @@ class RuntimeStore:
                 "ON CONFLICT(conv_id) DO UPDATE SET "
                 "run_id = excluded.run_id, token = excluded.token, "
                 "acquired_at = excluded.acquired_at, expires_at = excluded.expires_at "
-                "WHERE turn_locks.expires_at <= excluded.acquired_at OR turn_locks.run_id = excluded.run_id",
+                "WHERE turn_locks.expires_at <= excluded.acquired_at",
                 (conv_id, run_id, token, now.isoformat(timespec="milliseconds"),
                  (now + timedelta(seconds=ttl_s)).isoformat(timespec="milliseconds")),
             )
             if cursor.rowcount == 0:
-                return None
+                current = conn.execute(
+                    "SELECT token FROM turn_locks WHERE conv_id=? AND run_id=?", (conv_id, run_id)
+                ).fetchone()
+                return current["token"] if current else None
         return token
 
     def heartbeat_turn_lock(self, conv_id: str, token: str, ttl_s: float = 180.0) -> bool:
         """长调用续租；token 不匹配说明锁已易主，调用方必须停止本次执行。"""
         expires_at = (
-            datetime.now(timezone.utc) + timedelta(seconds=ttl_s)
+            self._clock() + timedelta(seconds=ttl_s)
         ).isoformat(timespec="milliseconds")
         with self._tx() as conn:
             cursor = conn.execute(
-                "UPDATE turn_locks SET expires_at = ? WHERE conv_id = ? AND token = ?",
-                (expires_at, conv_id, token),
+                "UPDATE turn_locks SET expires_at = ? WHERE conv_id = ? AND token = ? AND expires_at > ?",
+                (expires_at, conv_id, token, self._now()),
             )
             return cursor.rowcount > 0
 
@@ -414,7 +488,7 @@ class RuntimeStore:
         ).fetchone()
         if row is None:
             return None
-        if row["expires_at"] <= datetime.now(timezone.utc).isoformat(timespec="milliseconds"):
+        if row["expires_at"] <= self._clock().isoformat(timespec="milliseconds"):
             return None
         return dict(row)
 
@@ -434,7 +508,7 @@ class RuntimeStore:
         """创建待人工确认的处置工单。AI 的升级建议默认不自动执行，
         必须经过 accept / reject / revise 的显式人工决策。"""
         ticket_id = str(uuid.uuid4())[:12]
-        now = _now()
+        now = self._now()
         with self._tx() as conn:
             conn.execute(
                 "INSERT INTO handoff_tickets(ticket_id, run_id, conv_id, user_id, kind, priority, "
@@ -450,15 +524,21 @@ class RuntimeStore:
             )
         return ticket_id
 
+    def _ticket(self, row, now=None):
+        ticket = dict(row)
+        ticket.pop("rowid", None)
+        ticket["draft"] = json.loads(ticket["draft"])
+        if ticket["lease_until"] and ticket["lease_until"] <= (now or self._now()):
+            ticket["assignee"] = ticket["lease_until"] = None
+        return ticket
+
     def get_handoff(self, ticket_id: str) -> Optional[Dict[str, Any]]:
         row = self._conn.execute(
             "SELECT * FROM handoff_tickets WHERE ticket_id = ?", (ticket_id,)
         ).fetchone()
         if row is None:
             return None
-        ticket = dict(row)
-        ticket["draft"] = json.loads(ticket["draft"])
-        return ticket
+        return self._ticket(row)
 
     def list_handoffs(
         self, status: Optional[str] = None, limit: int = 50, *, q: str = "", offset: int = 0,
@@ -468,8 +548,10 @@ class RuntimeStore:
             clauses.append("status = ?")
             args.append(status)
         if q.strip():
-            clauses.append("(instr(lower(ticket_id), ?) OR instr(lower(summary), ?) "
-                           "OR instr(lower(revision_note), ?))")
+            clauses.append("(" + " OR ".join(
+                f"{self._match}(lower({column}), ?) > 0"
+                for column in ("ticket_id", "summary", "revision_note")
+            ) + ")")
             args.extend([q.strip().lower()] * 3)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         rows = self._conn.execute(
@@ -477,58 +559,68 @@ class RuntimeStore:
             " ORDER BY priority, created_at, rowid LIMIT ? OFFSET ?",
             (*args, max(1, min(limit, 200)), max(0, offset)),
         ).fetchall()
-        tickets = []
-        for row in rows:
-            ticket = dict(row)
-            ticket["draft"] = json.loads(ticket["draft"])
-            tickets.append(ticket)
-        return tickets
+        now = self._now()
+        return [self._ticket(row, now) for row in rows]
 
     def resolve_handoff(
-        self,
-        ticket_id: str,
-        decision: str,
-        note: str = "",
-        resolver: str = "agent-console",
+        self, ticket_id: str, decision: str, note: str = "",
+        resolver: str = "agent-console", expected_version: Optional[int] = None,
+        actor_role: str = "agent",
     ) -> Optional[Dict[str, Any]]:
-        """人工裁决工单。决策串行在 pending 状态上（条件更新），并发重复
-        提交只有一个生效，其余拿到 None——由路由层转成 409。
-
-        - accept / reject：写入终态与裁决人，审计同事务。
-        - revise：状态保持 pending，旧建议单原样保留在运行事件里，
-          修订意见入库并回写原运行事件流，供下一次续跑参考。
-        """
-        if decision not in _TICKET_DECISIONS:
+        """Check the version and lease under the same write lock as the decision."""
+        if decision not in (*_TICKET_DECISIONS, "claim", "release"):
             raise ValueError(f"非法决策: {decision}")
-        now = _now()
-        action = f"handoff.{decision}ed" if decision in ("accept", "reject") else "handoff.revised"
         with self._tx() as conn:
             row = conn.execute(
-                "SELECT status, run_id, conv_id, user_id FROM handoff_tickets WHERE ticket_id = ?",
-                (ticket_id,),
+                "SELECT * FROM handoff_tickets WHERE ticket_id = ?" + self._write_lock, (ticket_id,),
             ).fetchone()
             if row is None or row["status"] != HANDOFF_PENDING:
                 return None
+            if expected_version is not None and row["version"] != expected_version:
+                return None
+            owner = self._ticket(row)["assignee"]
+            if (owner and owner != resolver) or (decision == "release" and not owner):
+                return None
+            now = self._now()
+            until = (self._clock() + timedelta(minutes=5)).isoformat(timespec="milliseconds")
             if decision == "revise":
+                # Unclaimed tickets stay open for collaborative revision.
                 conn.execute(
-                    "UPDATE handoff_tickets SET revision_note = ?, revision_count = revision_count + 1 "
-                    "WHERE ticket_id = ? AND status = ?",
-                    (mask_pii(note), ticket_id, HANDOFF_PENDING),
+                    "UPDATE handoff_tickets SET revision_note=?, revision_count=revision_count+1, "
+                    "version=version+1, assignee=?, lease_until=?, revised_by=? WHERE ticket_id=?",
+                    (mask_pii(note), owner, until if owner else None, resolver, ticket_id),
+                )
+            elif decision in ("claim", "release"):
+                conn.execute(
+                    "UPDATE handoff_tickets SET assignee=?, lease_until=?, version=version+1 WHERE ticket_id=?",
+                    (resolver if decision == "claim" else None, until if decision == "claim" else None, ticket_id),
                 )
             else:
                 conn.execute(
-                    "UPDATE handoff_tickets SET status = ?, resolved_at = ?, resolver = ? "
-                    "WHERE ticket_id = ? AND status = ?",
-                    (_TICKET_DECISIONS[decision], now, resolver, ticket_id, HANDOFF_PENDING),
+                    "UPDATE handoff_tickets SET status=?, resolved_at=?, resolver=?, "
+                    "assignee=NULL, lease_until=NULL, version=version+1 WHERE ticket_id=?",
+                    (_TICKET_DECISIONS[decision], now, resolver, ticket_id),
                 )
+            if decision == "revise":
+                current = conn.execute("SELECT revision_count FROM handoff_tickets WHERE ticket_id=?",
+                                       (ticket_id,)).fetchone()
+                conn.execute(
+                    "INSERT INTO run_events(run_id,type,payload,created_at) VALUES(?,?,?,?)",
+                    (row["run_id"], "handoff.revision_requested", _masked_json({
+                        "ticket_id": ticket_id, "note": note, "revision_count": current["revision_count"],
+                    }), now),
+                )
+            actions = {"claim": "claimed", "release": "released", "revise": "revised",
+                       "accept": "accepted", "reject": "rejected"}
             conn.execute(
-                "INSERT INTO audit_logs(ts, user_id, conv_id, run_id, action, resource_type, resource_id, details) "
-                "VALUES(?,?,?,?,?,?,?,?)",
-                (now, row["user_id"], row["conv_id"], row["run_id"], action,
+                "INSERT INTO audit_logs(ts,user_id,conv_id,run_id,action,resource_type,resource_id,details,actor) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (now, row["user_id"], row["conv_id"], row["run_id"], "handoff." + actions[decision],
                  "handoff_ticket", ticket_id,
-                 mask_pii(json.dumps({"note": note, "resolver": resolver}, ensure_ascii=False))),
+                 _masked_json({"note": note, "resolver": resolver, "version": row["version"] + 1,
+                               "role": actor_role, "status": 200}), resolver),
             )
-        return self.get_handoff(ticket_id)
+            return self.get_handoff(ticket_id)
 
     # ── 审计 ─────────────────────────────────────────────────────────────────
 
@@ -536,6 +628,7 @@ class RuntimeStore:
         self,
         *,
         action: str,
+        actor: str = "",
         user_id: str = "",
         conv_id: str = "",
         run_id: str = "",
@@ -545,10 +638,10 @@ class RuntimeStore:
     ) -> None:
         with self._tx() as conn:
             conn.execute(
-                "INSERT INTO audit_logs(ts, user_id, conv_id, run_id, action, resource_type, resource_id, details) "
-                "VALUES(?,?,?,?,?,?,?,?)",
-                (_now(), user_id, conv_id, run_id, action, resource_type, resource_id,
-                 _masked_json(details or {})),
+                "INSERT INTO audit_logs(ts, user_id, conv_id, run_id, action, resource_type, resource_id, details, actor) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (self._now(), user_id, conv_id, run_id, action, resource_type, resource_id,
+                 _masked_json(details or {}), actor),
             )
 
     def list_audit(
@@ -557,10 +650,14 @@ class RuntimeStore:
         resource_type: str = "",
         resource_id: str = "",
         limit: int = 100,
+        actor: str = "",
     ) -> List[Dict[str, Any]]:
         query = "SELECT * FROM audit_logs"
         conditions: List[str] = []
         params: List[Any] = []
+        if actor:
+            conditions.append("actor = ?")
+            params.append(actor)
         if action:
             conditions.append("action = ?")
             params.append(action)

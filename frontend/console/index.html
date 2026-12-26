@@ -6,13 +6,14 @@
 <link rel="stylesheet" href="/console/style.css">
 <link rel="icon" href="data:,">
 <script defer src="/console/app.js"></script>
-<body>
+<body class="locked">
 <header>
 <strong><svg width="33" height="33" viewBox="0 0 40 40" fill="none" stroke-width="6"><path stroke="#51e2bd" d="M34 11H18a10 10 0 0 0 0 20h7"/><path stroke="white" d="M6 29h16a10 10 0 0 0 0-20h-7" transform="rotate(-45 20 20)"/></svg>CreditLife</strong>
 <nav><button aria-current="page">对话调试</button><button>人工工单</button><button>知识库</button><button>评测</button><button>运行状态</button></nav>
-<button id="settings" title="连接设置">连接中…</button>
+<button id="settings" title="退出当前账号">连接中…</button>
 </header>
 <main>
+<div id="tenant"></div>
 <section>
 <div class="bar"><h1>客服对话</h1><button id="reset">＋ 新会话</button></div>
 <div class="grid">
@@ -47,6 +48,7 @@
 <input type="search" aria-label="检索工单" maxlength="100" placeholder="工单号、摘要或修订意见">
 <button class="primary">查询</button><button type="button" id="clear">重置</button>
 </form>
+<button id="updates" hidden>队列有变化，点击更新并保留草稿</button>
 <div id="queue" aria-live="polite"></div>
 <button id="more" hidden>加载更多工单</button></section>
 <section hidden><div class="bar"><h1>知识库</h1><span id="count"></span></div>
@@ -55,8 +57,40 @@
 <hr><form id="upload"><input type="file" required accept=".json,.md,.txt"><button>上传文件</button></form><p>支持 UTF-8 文本、Markdown 或 JSON，最大 10 MB。</p><output></output></aside></div></section>
 <section hidden><div class="bar"><h1>回归评测</h1><button class="primary" id="run">运行评测</button></div>
 <article><p id="protocol"></p><div id="report"></div></article></section>
-<section hidden><div class="bar"><h1>运行状态</h1><button id="reload">重新加载技能</button></div><article id="status"></article></section>
+<section hidden><div class="bar"><h1>运行状态</h1><button id="reload">重新加载技能</button></div><article id="audit">
+<h3>操作审计</h3>
+<form id="auditFilter">
+<input aria-label="操作人" maxlength="32" placeholder="操作人账号">
+<select aria-label="操作类型">
+<option value="">全部操作</option>
+<option value="access.denied">权限拒绝</option>
+<option value="write.conflict">并发冲突</option>
+<option value="handoff.claimed">领取</option>
+<option value="handoff.released">释放</option>
+<option value="handoff.revised">修订</option>
+<option value="handoff.accepted">接管</option>
+<option value="handoff.rejected">关闭误报</option>
+<option value="conversation.read">查看对话</option>
+<option value="session.login">登录</option>
+<option value="session.logout">退出</option>
+</select>
+<button class="primary">查询审计</button>
+</form>
+<div id="auditRows" aria-live="polite"></div>
+</article>
+<article id="status"></article></section>
 </main>
-<dialog><form method="dialog"><h3>连接设置</h3><p>使用同源 API。密钥仅在本页内存中保留。</p><input type="password" autocomplete="off" placeholder="X-API-Key（可选）"><button class="primary">应用并检查</button></form></dialog>
+<dialog aria-labelledby="loginTitle">
+<form id="signin">
+<small>CreditLife　/　信贷服务</small>
+<h2 id="loginTitle">登录工作台</h2>
+<p id="mode">正在检查本机服务…</p>
+<label for="code">个人访问码</label>
+<input id="code" type="password" autocomplete="off" required maxlength="512" placeholder="输入管理员分配的访问码">
+<p id="failure" role="alert"></p>
+<button class="primary">登录</button>
+<small>登录仅在当前页面有效，到期后自动退出。</small>
+</form>
+</dialog>
 <div id="error" role="alert" hidden></div>
 </body></html>

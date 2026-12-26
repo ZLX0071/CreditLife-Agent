@@ -1,6 +1,6 @@
 # CreditLife-Agent — 面向银行信用卡与贷后催收场景的合规护栏型多 Agent 智能客服
 
-**`Python 3.12`** · **`FastAPI`** · **`Docker Compose 全栈`** · **`LLM: qwen-plus`** · **`评测: LLM-as-Judge 五维`** · **`SQLite 运行时持久层`** · **`CI: GitHub Actions`**
+**`Python 3.12`** · **`FastAPI`** · **`Docker Compose 全栈`** · **`LLM: qwen-plus`** · **`评测: LLM-as-Judge 五维`** · **`SQLite / PostgreSQL 运行时持久层`** · **`CI: GitHub Actions`**
 
 > **项目属性**：从一个通用电商客服多 Agent 架构出发做的信贷场景改编与深入——**合规护栏与评测体系为核心增量**（场景语料、分层评测集、合规评测维度、危机干预与多项工程修复为本人二开内容，关键决策见第 7 节，证据见 [评测报告](docs/评测报告.md)）。
 >
@@ -17,12 +17,91 @@
 ```bash
 python3.11 -m venv .venv
 .venv/bin/python -m pip install -r requirements-offline.txt
-CREDITLIFE_OFFLINE=1 .venv/bin/python -m uvicorn api.main:app --host 127.0.0.1 --port 18761
+.venv/bin/python -m scripts.local_demo
 ```
 
-打开 [信贷工作台](http://127.0.0.1:18761/)，右上角确认“离线模拟”。仅输入测试数据。会话、工单与导入的知识在进程退出时清空。配置了 `CREDITLIFE_API_KEY` 时点击右上角填写。浏览器默认只允许同源读写。独立前端须在 CREDITLIFE_CORS_ORIGINS 中列出完整来源（协议、主机与端口）。旧版入口为 `/legacy`。在线部署仍需完整 `requirements.txt` 和既有外部服务配置。
+打开 [信贷工作台](http://127.0.0.1:18761/)，确认页面显示“离线模拟”。启动终端会分别显示 north、south 两个租户各六个个人访问码。请仅在私人终端运行，不要将终端输出写入日志。使用不同标签页分别登录客户、坐席甲和坐席乙。退出或刷新页面需要重新登录。只输入虚构信息，结束进程后临时账号、会话、工单和导入资料一起清空。
+
+| 身份 | 工作台权限 |
+| --- | --- |
+| customer-1、customer-2 | 对话和本人历史。客户不会收到内部修订字段 |
+| agent-1、agent-2 | 本租户工单队列、已转人工的脱敏会话、领取与处理 |
+| observer | 本租户工单概览，无权查看对话或提交处理决定 |
+| admin | 本租户的对话调试、工单、知识库、评测、运行状态和操作审计 |
+
+客户发送“我要转人工”，坐席甲领取后可在 5 分钟内独占处理、续期或提前释放。另一位坐席可继续查看。页面每 10 秒及重新聚焦时检查队列，出现更新提示后可刷新，未提交意见留在当前页面。提交冲突会显示最新状态，系统不会自动重试写入。
+
+### 接口与兼容性
+
+- 个人访问码只用于 `POST /auth/login` 的 `X-API-Key` 头。后续请求带 `Authorization: Bearer <token>`，令牌有效期一小时。`POST /auth/logout` 撤销当前令牌。默认使用进程内会话，配置 Redis 后可在不同进程间验证和注销。工作台不写入浏览器持久存储。
+- 保留可选的 `CREDITLIFE_API_KEY` 作为 default 租户的单一管理员服务身份，不能代表不同坐席。临时启动器会清除此配置。常规启动可先执行 `.venv/bin/python -m scripts.create_accounts`，生成一次性显示的个人访问码，默认仅把摘要保存在被忽略的 `data/runtime/identities.json`。可通过 `CREDITLIFE_IDENTITIES_FILE` 指定独立路径。已有租户的权限变更在下一次请求校验，新增租户后重启各进程。请勿复用离职人员的账号名。
+- 原匿名调用现在返回 401。`/chat` 请省略 `user_id`，继续对话只需提供接口返回的 `conv_id`。旧版 `/legacy` 仅保留静态资源，未适配新登录流程。浏览器默认同源访问。
+- 提交 `POST /handoffs/{ticket_id}/resolve` 前先读取工单，将当前 `version` 与 `decision` 一并提交。支持 `claim`、`release`、`revise`、`accept`、`reject`。缺少版本返回 428，版本过期、他人持有或已结单返回 409，最新工单在 `detail.current` 中。处理人由服务端决定。
+- 完整服务仍需 `requirements.txt` 和外部依赖。工作台对话记忆按身份和会话分别存放，不再加载该身份在其他对话中的画像。
+
+### 多租户和双进程联调
+
+试用时，可在 north 创建一张工单，登录 south 的同名坐席确认队列不含这张工单。在 north 的「运行状态」查看操作审计，可按账号和操作类型查询最近 20 条记录。
+
+终端启动的临时演示默认使用内存。要演练服务重启、跨进程退出及 Redis 故障，先安装 Redis 6.2 或以上版本的可执行程序。仓库测试会自行启动独立的回环 Redis 和多个应用进程，使用随机访问码和临时业务目录，结束后关闭进程。无需启动其他服务。
+
+```bash
+TEST_REDIS_SERVER="$(command -v redis-server)" .venv/bin/python -m pytest -q tests/test_distributed.py
+```
+
+手动联调时，在两个应用进程上使用相同的环境变量、账号注册文件和本机数据目录。先准备本机专用 Redis，示例假定它监听 127.0.0.1 的 16379 端口。仅使用测试数据。
+
+```bash
+export CREDITLIFE_OFFLINE=1
+export CREDITLIFE_STATE_DIR="$PWD/data/runtime/shared"
+export CREDITLIFE_IDENTITIES_FILE="$PWD/data/runtime/identities.json"
+export CREDITLIFE_SESSION_REDIS_URL=redis://127.0.0.1:16379/0
+export CREDITLIFE_SESSION_NAMESPACE=creditlife-qa
+.venv/bin/python -m scripts.create_accounts  # 仅首次创建
+.venv/bin/python -m uvicorn api.main:app --host 127.0.0.1 --port 18761 --workers 2 --no-access-log
+```
+
+- 注册记录支持 `tenant`、`name`、`role` 和访问码摘要 `digest`。旧记录未指定租户时归入 default。租户名用小写字母开头，只允许小写字母、数字、下划线和连字符，最长 31 字符。不同租户可以使用相同账号名，访问码必须唯一。客户端传入的租户头或请求体字段不能改变服务端归属。
+- 坐席记录可用 `permissions` 数组列出 `history`、`claim`、`release`、`revise`、`accept`、`reject`。空数组代表只读概览，省略则保留原有六项权限。建议同时授予领取与释放。更新注册文件时使用原子替换。权限、租户、角色或访问码改变后需重新登录。
+- 使用独立的 Redis 命名空间隔离不同环境。`CREDITLIFE_SESSION_TTL` 可设置 1 至 86400 秒，默认 3600。登录会话只保存带有效期的令牌摘要键和身份绑定摘要。Redis 不可用时，登录和令牌校验返回 503；空库恢复后需重新登录。应用重启不影响仍在 Redis 中有效的令牌，浏览器刷新仍需重新登录。
+- 指定数据目录后，每个租户在独立子目录保存 SQLite 业务库和离线知识覆盖内容。旧的单库不会自动迁移到新目录。使用 SQLite 时多进程需在同一台主机上使用同一本地文件系统。工具追踪和监控统计保留在各进程内，可持久回放的数据请查运行事件和审计。多租户时关闭对外的进程级汇总指标接口。
 
 运行 `.venv/bin/python -m scripts.eval_offline` 复测本地规则。离线模式摘录演示资料，人工接管只创建本地记录，评测不使用模型裁判。详见 [本轮审查与验证](REVIEW.md)。
+
+### 多实例共享存储与故障恢复
+
+所有实例使用相同的账号注册表、PostgreSQL 连接配置和 Redis 服务。下面是本机测试地址示例，需要事先准备数据库、主备复制和 Sentinel。只想运行自动化演练时直接使用本节末尾的测试命令，测试自行创建临时服务。
+
+```bash
+export CREDITLIFE_OFFLINE=1
+export CREDITLIFE_IDENTITIES_FILE="$PWD/data/runtime/identities.json"
+export CREDITLIFE_POSTGRES_DSN='postgresql://qa@127.0.0.1:15432,127.0.0.1:15433/creditlife'
+unset CREDITLIFE_SESSION_REDIS_URL
+export CREDITLIFE_SENTINELS=127.0.0.1:26379,127.0.0.1:26380,127.0.0.1:26381
+export CREDITLIFE_SENTINEL_MASTER=creditlife
+export CREDITLIFE_SESSION_NAMESPACE=creditlife-qa
+```
+
+- 配置 DSN 后优先使用 PostgreSQL。每个进程为每个租户维护一条同步连接，在专用数据库内使用独立的 `creditlife_<tenant>` schema。应用账号需能创建和维护这些 schema。租约按数据库时钟计算。应用按已认证身份选择 schema，共用数据库角色，数据库角色本身能访问多个租户。
+- Sentinel 同时接管登录会话以及完整模式的 Redis 工作记忆和摘要，覆盖工作记忆的 `REDIS_URL`。可分别注入 `CREDITLIFE_SENTINEL_USER`、`CREDITLIFE_SENTINEL_PASSWORD` 与 `CREDITLIFE_SESSION_REDIS_USER`、`CREDITLIFE_SESSION_REDIS_PASSWORD`。命名空间仅隔离登录会话，不同环境请使用独立 Redis。离线模式从业务库取最近消息。完整模式的 ChromaDB 和账号文件仍需另行保障一致性。
+- PostgreSQL 仅连接可写节点。切换由外部管理，演练先确认 WAL 追平、停旧主、再提升备库。连接中断可能返回 503，下次请求重新选取可写节点。先查运行、消息或工单版本核实写入结果，避免盲目重放。Redis 由 Sentinel 自动选主，切换中可能需重新登录。退出时先把撤销记录写入业务库，防止 Redis 旧键复活。异步复制仍可能丢失尚未同步的数据。
+
+**从 SQLite 迁移**。先停所有写入，备份并核对租户和未完成运行，逐租户导入空目标。只读打开源库，排除临时会话锁，事务内按表校验行数、内容摘要和序列起点。相同快照重复导入会跳过，不校验此后新增的数据。出现错误时修复原因再导入。切换后若已产生新写入，不能直接退回旧库。
+
+```bash
+.venv/bin/python -m scripts.migrate_postgres --tenant north --source data/runtime/shared/north/runtime.db
+# 核对输出的行数和摘要后启动
+.venv/bin/python -m uvicorn api.main:app --host 127.0.0.1 --port 18761 --workers 2 --no-access-log
+```
+
+旧版 2fc0ebf 的裸 user_id 无法证明新账号归属。未升级的旧库只允许导入 default，历史会话、运行和工单的身份加上 `legacy:` 前缀，审计原文保留。同名客户请新建会话。已有租户标记的库会校验目标租户，缺乏标记的资料需要迁移人核对来源。迁移不复制登录令牌、账号注册表或 ChromaDB。
+
+**本机复测**。使用非 root 账号，安装 PostgreSQL 16 和 Redis 7 的服务端可执行文件。缺少程序时相应集成测试会跳过。
+
+```bash
+TEST_PG_BIN="$(pg_config --bindir)" TEST_REDIS_SERVER="$(command -v redis-server)" \
+  CREDITLIFE_OFFLINE=1 .venv/bin/python -m pytest -q
+```
 
 ## 1. Product Problem｜业务痛点
 
@@ -83,7 +162,7 @@ flowchart TB
     agents -- "关键词+Agent 类型" --> sk["SkillManager<br/>5 个双业务线规范"]
     app --> mem[("Redis 工作记忆 + 会话摘要")]
     app --> vec[("ChromaDB<br/>知识库/情景记忆/用户画像")]
-    app --> rt[("SQLite 运行时库<br/>runs · events · 升级工单 · 审计")]
+    app --> rt[("SQLite / PostgreSQL 运行时库<br/>runs · events · 升级工单 · 审计")]
     app --> obs["Monitor + Prometheus<br/>成功率·延迟·路由降权"]
     app --> ev["EndToEndEvaluator<br/>五维评测含合规"]
 ```
@@ -103,7 +182,7 @@ flowchart TB
 | **运行取消与僵尸对账** | `POST /runs/{id}/cancel` 条件更新 running → cancelled（已终结运行返回 409 不覆盖）；启动时把崩溃残留的超时 running 对账归档，看板上的 running 永远代表真的在跑 |
 | **同事务审计** | 工单创建/裁决、运行取消与审计日志在同一个事务提交，`GET /audit` 按工单/运行/action 查询，支撑事后追责 |
 | **PII 脱敏** | 手机号/身份证/银行卡/邮箱在落库前遮蔽（保留尾号供坐席核对） |
-| **API Key 认证** | 受保护接口要求 `X-API-Key`；CORS 白名单环境变量化；本地演示保持开放 |
+| **API Key 认证** | 个人访问码登录、限时令牌与角色校验，兼容独立管理员服务密钥 |
 | **Prometheus 业务指标** | `/metrics` 除进程指标外暴露 `creditlife_*`：轮次（按意图组/是否升级）、端到端时延分位、会话锁冲突、工单裁决、运行取消 |
 
 配套工程：运行时不变量文档（上表各条的"为什么"与验证命令）、28 个持久层/API 单测（全套 37 个）、CI（pytest + 评测集结构门禁）。
@@ -201,7 +280,7 @@ stateDiagram-v2
 
 ```bash
 git clone https://github.com/ZLX0071/CreditLife-Agent && cd CreditLife-Agent
-cp .env.example .env   # 填入 Anthropic 协议兼容的模型 API Key
+cp .env.example .env   # 配置模型凭据和独立的 CREDITLIFE_API_KEY 管理员密钥
 docker compose up -d --build
 # 浏览器打开 http://localhost:18761（对话控制台）或 http://localhost:8000/docs（API 调试）
 ```
@@ -211,7 +290,7 @@ docker compose up -d --build
 这是一个**高完成度的原型**，未到企业级。已知缺口：
 
 - **单实例部署，未做压测**——并发容量没有量化数据（LLM API 配额是当前主要外部瓶颈）；
-- **SQLite 单写者**——运行时层在单机部署下正确；多实例水平扩展需切换 PostgreSQL（接口已按可替换设计）；
+- **SQLite 单写者**——运行时层在单机部署下正确；多主机请配置共享 PostgreSQL 和 Redis Sentinel；
 - **执行锁无心跳续租**——长调用依赖 TTL（180s，约为当前最坏延迟的 7 倍）自动失效，不支持超长任务；
 - **无限流中间件**——认证已有，但单 Key 维度的限流/配额未实现；
 - **前端** 新工作台源码在 `frontend/console`，旧版 `frontend/dist` 仅保留构建产物。
@@ -232,7 +311,7 @@ docker compose up -d --build
 | **P1** | 限流与配额 | 待做 | 单 Key 令牌桶限流 + 每日额度（409/429 语义对齐运行时层） |
 | **P1** | 重试机制 | 待做 | 3 次指数退避（1s/2s/4s + 抖动），幂等白名单 + 重试预算，与熔断降级配套 |
 | **P1** | 锁心跳续租 | 待做 | turn lock 心跳线程，支持超长任务；对账任务比对锁与真实执行状态后再回收 |
-| **P2** | PostgreSQL 迁移 | 待做 | 替换 `_tx`/条件更新方言，支撑多实例部署 |
+| **P2** | PostgreSQL 迁移 | 本机演练通过 | 单租户快照导入、双进程冲突及主备切换 |
 | **P2** | Skills 语义匹配兜底 | 待做 | 关键词未命中时语义召回复核（当前为字符串包含匹配） |
 | **P2** | 真 embedding 替换 | 待做 | 本地字符 n-gram → 中文语义向量模型（重播种后回归验证） |
 | **P2** | 意图识别切轻量模型 | 待做 | 延迟与成本双降；**前提：重跑 54 条意图集，组级降幅 ≤2 个百分点才可采用** |
