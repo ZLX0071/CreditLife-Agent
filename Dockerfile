@@ -20,7 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # ── 阶段 2：安装 Python 依赖 ──────────────────────────────────────────────────
 FROM base AS dependencies
 
-COPY requirements.txt .
+COPY requirements*.txt ./
 RUN pip install --upgrade pip && \
     pip install -r requirements.txt
 

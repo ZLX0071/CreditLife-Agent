@@ -26,3 +26,8 @@ jobs:
 
       - name: 评测集结构门禁
         run: python scripts/check_eval_dataset.py
+
+      - name: 离线工作台回归
+        run: |
+          node --check frontend/console/app.js
+          python -m scripts.eval_offline

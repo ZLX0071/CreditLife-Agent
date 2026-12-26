@@ -16,9 +16,10 @@ import hashlib
 import json
 import logging
 import pathlib
+import re
+from collections import Counter
+from threading import Lock
 from typing import Any, Dict, List, Optional
-
-import chromadb
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,8 @@ class KnowledgeBase:
         chroma_port: int = 8000,
         chroma_path: str = "./data/chroma",
     ):
+        import chromadb
+
         # 优先连接独立 ChromaDB 服务（服务端内置 embedding 模型，客户端无需下载）
         self._use_server = False
         try:
@@ -80,6 +83,7 @@ class KnowledgeBase:
         长文档会自动切片（每片 500 字）。
         """
         ids, docs, metas = [], [], []
+        seen = set()
 
         for doc in documents:
             title   = doc.get("title", "")
@@ -88,13 +92,16 @@ class KnowledgeBase:
 
             for i, chunk in enumerate(chunks):
                 doc_id = hashlib.md5(f"{title}_{i}_{chunk[:50]}".encode()).hexdigest()
+                if doc_id in seen:
+                    continue
+                seen.add(doc_id)
                 ids.append(doc_id)
                 docs.append(chunk)
                 metas.append({"title": title, "chunk_index": i, "total_chunks": len(chunks)})
 
         if ids:
             # ChromaDB 会自动生成 Embedding
-            self._collection.add(ids=ids, documents=docs, metadatas=metas)
+            self._collection.upsert(ids=ids, documents=docs, metadatas=metas)
             logger.info(f"知识库导入 {len(ids)} 个文档片段")
 
         return len(ids)
@@ -109,6 +116,8 @@ class KnowledgeBase:
 
         ChromaDB 内部自动将 query 转为向量，与存储的文档向量做余弦相似度匹配。
         """
+        if not query.strip() or top_k <= 0:
+            return []
         results = self._collection.query(
             query_texts=[query],
             n_results=top_k,
@@ -140,7 +149,7 @@ class KnowledgeBase:
 
     async def doc_count_async(self) -> int:
         """异步获取文档片段数量。"""
-        return await asyncio.to_thread(self._collection.count)
+        return await asyncio.to_thread(lambda: self.doc_count)
 
     # ── MCP 工具 handler ─────────────────────────────────────────────────────
 
@@ -162,27 +171,20 @@ class KnowledgeBase:
 
     def _chunk_text(self, text: str, chunk_size: int = 500) -> List[str]:
         """将长文本按 chunk_size 切片，保留语义完整性（按句号/换行切分）。"""
-        if len(text) <= chunk_size:
-            return [text] if text.strip() else []
-
+        if chunk_size < 1:
+            raise ValueError("chunk_size must be positive")
         chunks = []
-        current = ""
-        # 按句子切分
-        sentences = text.replace("\n", "。").split("。")
-        for sent in sentences:
-            sent = sent.strip()
-            if not sent:
-                continue
-            if len(current) + len(sent) + 1 > chunk_size:
-                if current:
-                    chunks.append(current)
-                current = sent
-            else:
-                current = f"{current}。{sent}" if current else sent
-
-        if current:
-            chunks.append(current)
-
+        start = 0
+        while start < len(text):
+            end = start + chunk_size
+            if end < len(text):
+                boundary = max(text.rfind(c, start, end) for c in "。！？\n")
+                if boundary >= start:
+                    end = boundary + 1
+            chunk = text[start:end]
+            if chunk.strip():
+                chunks.append(chunk)
+            start = end
         return chunks
 
     def _load_default_docs(self) -> None:
@@ -196,7 +198,7 @@ class KnowledgeBase:
         """
         import os
 
-        seed_dir = pathlib.Path(os.getenv("KNOWLEDGE_SEED_DIR", "/app/data/demo_docs"))
+        seed_dir = pathlib.Path(os.getenv("KNOWLEDGE_SEED_DIR", pathlib.Path(__file__).resolve().parents[1] / "data/demo_docs"))
         default_docs: List[Dict[str, str]] = []
 
         if seed_dir.is_dir():
@@ -211,7 +213,10 @@ class KnowledgeBase:
                 try:
                     items = json.loads(json_path.read_text(encoding="utf-8"))
                     for item in items if isinstance(items, list) else []:
-                        if isinstance(item, dict) and item.get("title") and item.get("content"):
+                        if isinstance(item, dict) and all(
+                            isinstance(item.get(key), str) and item[key].strip()
+                            for key in ("title", "content")
+                        ):
                             default_docs.append({"title": item["title"], "content": item["content"]})
                 except Exception as ex:
                     logger.warning(f"读取种子文档失败 {json_path.name}: {ex}")
@@ -222,3 +227,63 @@ class KnowledgeBase:
 
         self.add_documents(default_docs)
         logger.info(f"已从 {seed_dir} 导入默认知识库: {len(default_docs)} 篇文档")
+
+
+def _terms(text: str) -> set[str]:
+    """中文连续二字词与英文/数字整词。过滤常见问句，避免只因“怎么”召回。"""
+    terms = set()
+    for token in re.findall(r"[一-鿿]+|[a-z0-9]+", text.casefold()):
+        if token.isascii():
+            terms.add(token)
+        else:
+            terms.update(token[i:i + 2] for i in range(len(token) - 1))
+    return terms - {"怎么", "如何", "什么", "可以", "请问", "办理", "我的", "是否", "演示"}
+
+
+class OfflineKnowledgeBase(KnowledgeBase):
+    """小规模演示用内存索引。按标题替换，重启丢弃上传内容，不连接 Chroma。"""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._documents = {}
+        self._load_default_docs()
+
+    def add_documents(self, documents: List[Dict[str, str]]) -> int:
+        updates = {}
+        for doc in documents:
+            title = doc["title"].strip()
+            chunks = self._chunk_text(doc["content"])
+            if title and chunks:
+                updates[title] = [
+                    (chunk, _terms(chunk), _terms(title + " " + chunk.splitlines()[0]))
+                    for chunk in chunks
+                ]
+        with self._lock:
+            self._documents.update(updates)
+        return sum(map(len, updates.values()))
+
+    @property
+    def doc_count(self) -> int:
+        with self._lock:
+            return sum(map(len, self._documents.values()))
+
+    def search(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
+        terms = _terms(query)
+        if not terms or top_k <= 0:
+            return []
+        with self._lock:
+            snapshot = list(self._documents.items())
+        # 降低“信用卡”等高频词对业务主题的干扰。仅统计本次查询词。
+        frequency = Counter(term for _, chunks in snapshot for _, body, heading in chunks
+                            for term in terms & (body | heading))
+        weights = {term: 1 / (1 + count) for term, count in frequency.items()}
+        total = sum(weights.values())
+        items = []
+        for title, chunks in snapshot:
+            for i, (chunk, body, heading) in enumerate(chunks):
+                hits = terms & (body | heading)
+                if hits:
+                    score = sum(weights[t] * (1.5 if t in heading else 1) for t in hits) / (1.5 * total)
+                    items.append({"title": title, "content": chunk,
+                                  "score": round(score, 4), "chunk": i})
+        return sorted(items, key=lambda item: -item["score"])[:top_k]

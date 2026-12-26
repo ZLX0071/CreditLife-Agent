@@ -1,0 +1,233 @@
+'use strict'
+const $ = s => document.querySelector(s)
+const tabs = [...document.querySelectorAll('nav button')]
+const pages = [...document.querySelectorAll('section')]
+const json = value => JSON.stringify(value,null,2)
+const pct = n => Math.round(n*1000)/10 + '%'
+let key='', conversation=null, timer, offline, runId
+function append(parent,tag,text,cls=''){
+  const item=document.createElement(tag)
+  item.className=cls
+  item.textContent=text
+  parent.append(item)
+  return item
+}
+function details(parent,label,value){
+  const d=append(parent,'details','')
+  append(d,'summary',label)
+  append(d,'pre',json(value))
+}
+function error(e){
+  clearTimeout(timer)
+  $('#error').textContent=e.message
+  $('#error').hidden=false
+  timer=setTimeout(()=>$('#error').hidden=true,5000)
+}
+async function api(path,body){
+  const headers=key?{'X-API-Key':key}:{}
+  if(body && !(body instanceof FormData)){
+    headers['Content-Type']='application/json'
+    body=JSON.stringify(body)
+  }
+  const r=await fetch(path,{method:body?'POST':'GET',headers,body,signal:AbortSignal.timeout(path==='/eval/run'?600000:90000)})
+  const data=await r.json()
+  if(!r.ok) throw Error(data.detail?.message || (typeof data.detail==='string'?data.detail:'请求失败，请检查输入或连接 · '+r.status))
+  return data
+}
+function bind(selector,action){
+  const el=$(selector), form=el.tagName==='FORM'
+  el[form?'onsubmit':'onclick']=async e=>{
+    e.preventDefault()
+    const btn=form?el.querySelector('button'):el
+    const label=btn.textContent
+    btn.disabled=true
+    btn.textContent='处理中…'
+    $('#error').hidden=true
+    try{await action(el)}catch(e){error(e)}
+    finally{btn.disabled=false;btn.textContent=label}
+  }
+}
+async function connect(){
+  $('#settings').textContent='未连接 ⚙'
+  offline=undefined
+  const state=await api('/health')
+  offline=state.offline
+  $('#compose textarea').placeholder=offline?'输入测试问题，请勿填写真实个人信息':'问题及上下文会发送至模型，请只使用虚构数据'
+  $('#settings').textContent=offline?'离线模拟 ⚙':state.local?'在线模型 · 临时会话 ⚙':'在线服务 ⚙'
+  $('#protocol').textContent=offline?'54 条意图、40 组对话。离线检查工具执行、回复非空、隐私及必要转人工，语义质量需人工复核。':'在线评测会调用模型并产生费用。'
+  await api('/handoffs?limit=1')
+}
+$('#settings').onclick=()=>$('dialog').showModal()
+$('dialog form').onsubmit=()=>{
+  key=$('dialog input').value.trim()
+  connect().then(()=>tabs.find(t=>t.hasAttribute('aria-current')).click()).catch(error)
+}
+connect().catch(error)
+tabs.forEach((tab,i)=>tab.onclick=()=>{
+  tabs.forEach(t=>t.removeAttribute('aria-current'))
+  tab.setAttribute('aria-current','page')
+  pages.forEach((page,j)=>page.hidden=i!==j)
+  const action=[null,queue,stats,null,statusView][i]
+  if(action) action().catch(error)
+})
+for(let i=0;i<24;i++) $('#waves').insertAdjacentHTML('beforeend', '<path d="M42 90 Q'+(100+i*2)+' '+(75-i*5)+' 150 '+(45+i*3)+'"/>')
+const input=$('#compose textarea'), stream=$('#stream')
+const samples=[
+ ['账单分期','分期手续费怎么算？','信用卡分期手续费怎么算？','M3 5h18v14H3zM3 10h18M7 15h4'],
+ ['还款异常','自动扣款未成功','自动还款今天怎么没扣款成功？','M4 10a8 8 0 1 1 1 7M4 4v6h6M12 8v5l3 2'],
+ ['交易安全','收到陌生消费短信','我卡在身上，却收到了一条消费短信，是不是被盗刷了？','M12 2l8 4v6q0 6-8 10-8-4-8-10V6zM12 7v5m0 4v.2'],
+ ['人工服务','申请转接客服','我要转人工客服。','M3 16v-5a9 9 0 0 1 18 0v5M3 12h4v6H3zM21 12h-4v6h4q0 3-8 3']
+]
+for(const [name,hint,msg,path] of samples){
+  const btn=append($('#samples'),'button','')
+  btn.innerHTML='<svg width="40" height="40" viewBox="0 0 24 24" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7" fill="none"><path d="'+path+'"/></svg>'
+  append(append(btn,'span',name),'small',hint)
+  btn.onclick=()=>{input.value=msg;input.focus()}
+}
+function decision(r){
+  const panel=$('#path')
+  panel.replaceChildren()
+  const labels=['意图识别','坐席路由','知识检索','人工复核']
+  const values=r?[r.intent+' · '+pct(r.intent_confidence),r.agent_types.join(' + ')+' · '+pct(r.routing_confidence),r.knowledge_used?'已调用知识库':'未调用知识库',r.ticket_id?'已创建工单':'本轮未转人工']:['等待客户问题','识别后分配处理坐席','按需查询业务规则','检查是否需要转接']
+  labels.forEach((label,i)=>{
+    const row=append(panel,'div',label,r?'step done':'step')
+    append(row,'p',values[i])
+  })
+  if(r){
+    append(panel,'small','本轮耗时 '+r.latency_ms+' ms')
+    if(r.ticket_id) append(panel,'button','查看工单').onclick=()=>tabs[1].click()
+    details(panel,'路由依据',{原因:r.routing_reason,来源:r.intent_source_scores,工具:r.tools_used,运行编号:r.run_id})
+  }
+  runId=r?.run_id
+  $('aside>details').hidden=!r
+  $('aside>details').open=false
+}
+decision()
+$('aside>details').ontoggle=async e=>{
+  if(!e.target.open)return
+  const id=runId, pre=$('aside>details pre')
+  pre.textContent='读取中…'
+  try{
+    const data=await api('/runs/'+id+'/events')
+    if(id===runId) pre.textContent=json(data.events)
+  }catch(e){pre.textContent=e.message}
+}
+$('#reset').onclick=()=>{
+  conversation=null
+  stream.querySelectorAll('.bubble').forEach(el=>el.remove())
+  $('#intro').hidden=false
+  input.value=''
+  decision()
+}
+input.onkeydown=e=>{
+  if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){
+    e.preventDefault()
+    if(!input.readOnly) $('#compose').requestSubmit()
+  }
+}
+bind('#compose',async()=>{
+  const message=input.value.trim()
+  if(!message) throw Error('请输入客户问题')
+  if(offline===undefined) throw Error('请先连接服务')
+  $('#intro').hidden=true
+  $('#reset').disabled=input.readOnly=true
+  const mine=append(stream,'div',message,'bubble mine')
+  stream.scrollTop=stream.scrollHeight
+  try{
+    const r=await api('/chat',{message,conv_id:conversation,user_id:'console-demo'})
+    conversation=r.conv_id
+    append(stream,'div',r.response,'bubble')
+    decision(r)
+    input.value=''
+    stream.scrollTop=stream.scrollHeight
+  }catch(e){
+    mine.remove()
+    $('#intro').hidden=!!conversation
+    throw e
+  }finally{$('#reset').disabled=input.readOnly=false;input.focus()}
+})
+async function queue(){
+  const q=$('#queue')
+  q.replaceChildren()
+  const {items}=await api('/handoffs')
+  if(!items.length) append(q,'article','暂无待处理工单')
+  for(const t of items){
+    const a=append(q,'article','')
+    append(a,'h3',(t.kind==='crisis'?'危机干预':'人工接管')+' · P'+t.priority)
+    append(a,'small',t.ticket_id)
+    const history=append(a,'details','')
+    append(history,'summary','查看脱敏对话')
+    const log=append(history,'div','')
+    history.ontoggle=async()=>{
+      if(!history.open)return
+      try{
+        const data=await api('/conversations/'+encodeURIComponent(t.conv_id)+'/messages')
+        log.replaceChildren()
+        for(const m of data.messages)append(log,'p',(m.role==='user'?'客户 · ':'客服 · ')+m.content)
+      }catch(e){log.textContent=e.message}
+    }
+    append(a,'p',t.summary)
+    if(t.revision_note) append(a,'p','修订意见 · '+t.revision_note)
+    const note=append(a,'input','')
+    note.placeholder='填写处理意见（修订时必填）'
+    for(const [decision,label] of [['revise','提交修订'],['accept','接管'],['reject','关闭误报']]){
+      append(a,'button',label).onclick=async()=>{
+        if(decision==='revise'&&!note.value.trim())return error(Error('请填写修订意见'))
+        if(!confirm('确认'+label+'？'))return
+        try{
+          await api('/handoffs/'+t.ticket_id+'/resolve',{decision,note:note.value.trim()})
+          await queue()
+        }catch(e){error(e)}
+      }
+    }
+  }
+}
+bind('#refresh',queue)
+async function stats(){
+  $('#count').textContent=(await api('/knowledge/stats')).total_chunks+' 个片段'
+}
+bind('#search',async form=>{
+  const area=$('#results')
+  area.replaceChildren()
+  const {results}=await api('/search?query='+encodeURIComponent(form.elements[0].value),{})
+  if(!results?.length)append(area,'p','未找到相关内容')
+  for(const r of results||[]){
+    append(area,'h4',r.title)
+    append(area,'p',r.content)
+  }
+})
+for(const action of ['add','upload'])bind('#'+action,async form=>{
+  $('output').textContent=''
+  const [title,content]=form.elements
+  const body=action==='add'?{documents:[{title:title.value,content:content.value}]}:new FormData()
+  if(action==='upload')body.append('file',title.files[0])
+  $('output').textContent=(await api('/knowledge/'+action,body)).message
+  form.reset()
+  await stats()
+})
+bind('#run',async()=>{
+  if(!offline&&!confirm('在线评测可能产生模型费用，继续吗？'))return
+  const area=$('#report')
+  area.replaceChildren()
+  const r=await api('/eval/run',{})
+  const intent=r.results.find(x=>x.test_id==='intent_recognition')
+  if(intent){
+    append(area,'h2','意图命中 '+intent.metadata.correct+' / '+intent.metadata.total)
+    append(area,'p',intent.detail)
+    for(const c of intent.metadata.cases.filter(c=>c.predicted!==c.expected))
+      append(area,'p',c.message+' · 预期 '+c.expected+'，识别为 '+c.predicted)
+  }
+  const turns=r.results.filter(x=>x!==intent)
+  append(area,'h3','对话通过 '+turns.filter(t=>t.passed).length+' / '+turns.length+' 轮')
+  for(const t of turns.sort((a,b)=>a.passed-b.passed))details(area,(t.passed?'通过 · ':'失败 · ')+t.detail,t)
+  details(area,'评分、回归与建议',{评分:r.avg_scores,回归:r.regressions,建议:r.recommendations})
+})
+async function statusView(){
+  const [m,s]=await Promise.all([api('/monitor'),api('/skills')])
+  const a=$('#status')
+  a.replaceChildren()
+  append(a,'h3',m.active_alerts.length+' 条告警 · '+s.count+' 项技能')
+  for(const skill of s.skills)details(a,skill.name+' · '+skill.description,skill)
+  details(a,'坐席、工具与告警',m)
+}
+bind('#reload',async()=>{await api('/skills/reload',{});await statusView()})

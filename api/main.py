@@ -11,7 +11,7 @@ import pathlib
 import sys
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional
+from typing import Literal, Any, Dict, List, Optional
 
 
 _ROOT = str(pathlib.Path(__file__).parent.parent.resolve())
@@ -25,7 +25,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from pydantic import BaseModel, Field
 
-from core.config import CRISIS_KEYWORDS, DEFAULT_MODEL
+from core.config import DEFAULT_MODEL
+from core.intent_recognizer import is_crisis as detect_crisis
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 from core.runtime import RUN_ACTIVE, HANDOFF_PENDING, RuntimeStore, require_api_key
 
 load_dotenv()
@@ -97,20 +100,25 @@ async def lifespan(app: FastAPI):
     from agents.agent_orchestrator import AgentOrchestrator, Request, build_shared_rag_tools
     from core.intent_recognizer import IntentRecognizer
     from evaluation.evaluator import EndToEndEvaluator
-    from mcp.knowledge_base import KnowledgeBase
+    from mcp.knowledge_base import KnowledgeBase, OfflineKnowledgeBase
     from mcp.tool_manager import MCPToolManager, Tool
     from memory.conversation_memory import MemoryManager
     from monitor.performance_monitor import PerformanceMonitor
     from core.skill_loader import SkillManager
 
-    cfg = _anthropic_cfg()
+    offline = app.state.offline = os.getenv("CREDITLIFE_OFFLINE") == "1"
+    # 轻量联调使用内存会话和样例知识库，但保留真实模型调用。
+    local = app.state.local = offline or os.getenv("CREDITLIFE_LOCAL") == "1"
+    if local and not offline and not os.getenv("CREDITLIFE_API_KEY", "").strip():
+        raise RuntimeError("轻量在线联调须设置独立的 CREDITLIFE_API_KEY")
+    cfg = {"api_key": "offline", "model": "local"} if offline else _anthropic_cfg()
     logger.info(f"模型: {cfg['model']}  base_url: {cfg.get('base_url', '(官方)')}")
 
     # 运行时持久层：会话/运行/事件/工单/审计落库（SQLite 单文件，可换 PostgreSQL）
     runtime_db = os.getenv("CREDITLIFE_RUNTIME_DB", str(pathlib.Path(_ROOT) / "data" / "runtime.db"))
-    if runtime_db != ":memory:":
+    if not local and runtime_db != ":memory:":
         pathlib.Path(runtime_db).parent.mkdir(parents=True, exist_ok=True)
-    _runtime = RuntimeStore(runtime_db)
+    _runtime = RuntimeStore(":memory:" if local else runtime_db)
     # 僵尸运行对账：上次进程在 create_run 与 finish_run 之间崩溃留下的
     # running 记录，启动时统一归档为 cancelled（审计同事务），保证看板上
     # 的 running 永远代表真的在跑。
@@ -121,10 +129,11 @@ async def lifespan(app: FastAPI):
         RUN_CANCELLATIONS.labels(source="reconcile").inc()
     if stale_runs:
         logger.warning("启动对账：归档 %d 条僵尸运行 -> %s", len(stale_runs), [r["run_id"] for r in stale_runs])
-    logger.info(f"运行时持久层: {runtime_db}")
+    logger.info("运行时持久层: %s", ":memory:" if local else runtime_db)
 
     # 意图识别器（Orchestrator 内部也会创建，这里单独暴露给 Evaluator）
     recognizer = IntentRecognizer(
+        offline=offline,
         api_key=cfg["api_key"],
         base_url=cfg.get("base_url"),
         model=cfg["model"],
@@ -138,8 +147,15 @@ async def lifespan(app: FastAPI):
     )
     _skill_manager.load()
 
+    kb = OfflineKnowledgeBase() if local else KnowledgeBase(
+        chroma_host=os.getenv("CHROMA_HOST", "chromadb"),
+        chroma_port=int(os.getenv("CHROMA_PORT", "8000")),
+        chroma_path=os.getenv("CHROMA_PERSIST_DIRECTORY", "/app/data/chroma"),
+    )
+
     # Agent 编排器
     _orchestrator = AgentOrchestrator(
+        offline=offline, offline_kb=kb if offline else None,
         api_key=cfg["api_key"],
         base_url=cfg.get("base_url"),
         model=cfg["model"],
@@ -147,7 +163,7 @@ async def lifespan(app: FastAPI):
     )
 
     # 记忆管理器（Redis 工作记忆 + ChromaDB 情景记忆/用户画像）
-    _memory = MemoryManager(
+    _memory = None if local else MemoryManager(
         redis_url=os.getenv("REDIS_URL", "redis://redis:6379/0"),
         chroma_host=os.getenv("CHROMA_HOST", "chromadb"),
         chroma_port=int(os.getenv("CHROMA_PORT", "8000")),
@@ -162,11 +178,6 @@ async def lifespan(app: FastAPI):
         api_key=cfg["api_key"],
         base_url=cfg.get("base_url"),
         model=cfg["model"],
-    )
-    kb = KnowledgeBase(
-        chroma_host=os.getenv("CHROMA_HOST", "chromadb"),
-        chroma_port=int(os.getenv("CHROMA_PORT", "8000")),
-        chroma_path=os.getenv("CHROMA_PERSIST_DIRECTORY", "/app/data/chroma"),
     )
     logger.info(f"知识库已加载: {await kb.doc_count_async()} 个文档片段")
 
@@ -202,7 +213,7 @@ async def lifespan(app: FastAPI):
         supports_rerank=True,
         fallback=knowledge_fallback,
     ))
-    if _orchestrator is not None:
+    if not offline and _orchestrator is not None:
         _orchestrator.set_shared_tools(build_shared_rag_tools(_tool_manager))
 
     # 性能监控（可选启动 Prometheus）
@@ -211,19 +222,20 @@ async def lifespan(app: FastAPI):
         orchestrator=_orchestrator,
         tool_manager=_tool_manager,
         interval_s=float(os.getenv("MONITOR_INTERVAL", "10")),
-        webhook_url=os.getenv("ALERT_WEBHOOK_URL") or None,
-        prometheus_port=prom_port,
+        webhook_url=None if local else os.getenv("ALERT_WEBHOOK_URL") or None,
+        prometheus_port=None if local else prom_port,
     )
     await _monitor.start()
 
     # 评测器（EVAL_JUDGE_MODEL 可指定独立评测模型，默认与对话同模型）
     _evaluator = EndToEndEvaluator(
+        offline=offline,
         orchestrator=_orchestrator,
         recognizer=recognizer,
         api_key=cfg["api_key"],
         base_url=cfg.get("base_url"),
         model=os.getenv("EVAL_JUDGE_MODEL") or cfg["model"],
-        baseline_path=os.getenv("EVAL_BASELINE_PATH", "/app/data/eval/baseline.json"),
+        baseline_path=None if local else os.getenv("EVAL_BASELINE_PATH", "/app/data/eval/baseline.json"),
     )
 
     logger.info("CreditLife 已就绪")
@@ -234,6 +246,8 @@ async def lifespan(app: FastAPI):
         await _memory.close()
     if _runtime is not None:
         _runtime.close()
+    _orchestrator = _memory = _tool_manager = _monitor = _evaluator = _skill_manager = _runtime = None
+    app.state.offline = app.state.local = False
     logger.info("CreditLife 已关闭")
 
 
@@ -244,6 +258,8 @@ app = FastAPI(
     lifespan=lifespan,
     docs_url="/docs",
 )
+
+app.state.offline = app.state.local = False
 
 # CORS 来源由环境决定：默认放开便于本地演示，生产必须配置为明确域名列表。
 _cors_origins = [o.strip() for o in os.getenv("CREDITLIFE_CORS_ORIGINS", "*").split(",") if o.strip()]
@@ -257,7 +273,7 @@ app.add_middleware(
 
 # ── 请求/响应模型 ─────────────────────────────────────────────────────────────
 class ChatRequest(BaseModel):
-    message:     str
+    message:     str = Field(max_length=4000, pattern=r"\S")
     user_id:     str = "anonymous"
     conv_id:     Optional[str] = None
 
@@ -301,7 +317,7 @@ class RecentToolTracesResponse(BaseModel):
 async def health():
     if _orchestrator is None:
         raise HTTPException(503, "服务未就绪")
-    return {"status": "ok", "agents": _orchestrator.get_stats()}
+    return {"status": "ok", "offline": app.state.offline, "local": app.state.local, "agents": _orchestrator.get_stats()}
 
 
 @app.get("/skills", tags=["Skills"])
@@ -333,7 +349,7 @@ async def chat(req: ChatRequest):
     运行全程落库（runs + run_events）；同一会话并发请求返回 409，
     断线后可通过 GET /runs/{run_id}/events 增量回放。
     """
-    if _orchestrator is None or _memory is None or _runtime is None:
+    if _orchestrator is None or (_memory is None and not app.state.local) or _runtime is None:
         raise HTTPException(503, "服务未就绪")
 
     from agents.agent_orchestrator import Request as OrcReq
@@ -359,7 +375,12 @@ async def chat(req: ChatRequest):
     ticket_id: Optional[str] = None
     try:
         # 1. 读取记忆上下文
-        mem_ctx = await _memory.get_context(req.user_id, conv_id, query=req.message)
+        if app.state.local:
+            from memory.conversation_memory import MemoryContext, Message
+            rows = _runtime.list_messages(conv_id, limit=5)
+            mem_ctx = MemoryContext([Message(MsgRole(m["role"]), m["content"]) for m in rows], [], {}, "")
+        else:
+            mem_ctx = await _memory.get_context(req.user_id, conv_id, query=req.message)
 
         history = [
             {"role": m.role.value, "content": m.content}
@@ -427,7 +448,7 @@ async def chat(req: ChatRequest):
 
         # 5. 升级 → 生成待人工确认的处置工单（AI 建议默认不自动执行）
         if result.escalated:
-            is_crisis = any(kw in req.message for kw in CRISIS_KEYWORDS)
+            is_crisis = detect_crisis(req.message)
             urgency_is_critical = intent_result.urgency is not None and intent_result.urgency.name == "CRITICAL"
             priority = 1 if (is_crisis or urgency_is_critical) else 2
             ticket_id = _runtime.create_handoff(
@@ -476,12 +497,13 @@ async def chat(req: ChatRequest):
             },
         )
 
-        # 8. 写入记忆
-        await _memory.add_message(req.user_id, conv_id, MsgRole.USER, req.message)
-        await _memory.add_message(req.user_id, conv_id, MsgRole.ASSISTANT, result.response)
+        if _memory is not None:
+            # 8. 写入记忆
+            await _memory.add_message(req.user_id, conv_id, MsgRole.USER, req.message)
+            await _memory.add_message(req.user_id, conv_id, MsgRole.ASSISTANT, result.response)
 
-        # 9. 异步更新用户画像（不阻塞响应）
-        asyncio.create_task(_memory.update_profile(req.user_id, conv_id))
+            # 9. 异步更新用户画像（不阻塞响应）
+            asyncio.create_task(_memory.update_profile(req.user_id, conv_id))
 
         return ChatResponse(
             conv_id=conv_id,
@@ -534,7 +556,7 @@ async def monitor_summary():
     return _monitor.summary()
 
 
-@app.get("/trace/tool/{request_id}", response_model=ToolTraceResponse)
+@app.get("/trace/tool/{request_id}", response_model=ToolTraceResponse, dependencies=_PROTECTED)
 async def get_tool_trace(request_id: str):
     """查看某次请求的工具调用明细。"""
     if _orchestrator is None:
@@ -547,7 +569,7 @@ async def get_tool_trace(request_id: str):
     )
 
 
-@app.get("/trace/tools", response_model=RecentToolTracesResponse)
+@app.get("/trace/tools", response_model=RecentToolTracesResponse, dependencies=_PROTECTED)
 async def list_recent_tool_traces(limit: int = 20):
     """查看最近 N 次请求的工具调用明细。"""
     if _orchestrator is None:
@@ -623,7 +645,7 @@ async def get_conversation_messages(conv_id: str, limit: int = 100):
 
 class HandoffResolveInput(BaseModel):
     """人工裁决输入。decision: accept（接管处理）/ reject（误报关闭）/ revise（补充要求，保持待处理）。"""
-    decision: str
+    decision: Literal["accept", "reject", "revise"]
     note: str = ""
     resolver: str = "agent-console"
 
@@ -706,19 +728,24 @@ async def search(query: str, top_k: int = 5):
     """
     if _tool_manager is None:
         raise HTTPException(503, "服务未就绪")
+    if not query.strip() or len(query) > 1000 or not 1 <= top_k <= 20:
+        raise HTTPException(422, "请输入 1–1000 字的查询，返回条数须为 1–20")
+    if app.state.local:
+        result = await _tool_manager.call("knowledge_search", {"query": query, "top_k": top_k})
+        return {"query": query, "results": result.data, "reranked": False}
     result = await _tool_manager.search_with_rewrite("knowledge_search", query, top_k=top_k)
     return {"query": query, "results": result.data, "reranked": result.reranked}
 
 
 class DocInput(BaseModel):
     """单篇文档输入。"""
-    title:   str
-    content: str
+    title:   str = Field(pattern=r"\S")
+    content: str = Field(pattern=r"\S")
 
 
 class BatchDocInput(BaseModel):
     """批量文档导入请求体。"""
-    documents: List[DocInput]
+    documents: List[DocInput] = Field(min_length=1)
 
 
 class EvalIntentInput(BaseModel):
@@ -791,14 +818,19 @@ async def upload_knowledge(file: UploadFile = File(...)):
         raise HTTPException(503, "知识库未初始化")
     kb = tool.handler.__self__
 
-    content = await file.read()
+    content = await file.read(10 * 1024 * 1024 + 1)
     if len(content) > 10 * 1024 * 1024:
         raise HTTPException(413, "文件大小超过 10MB 限制")
 
-    text = content.decode("utf-8", errors="ignore")
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise HTTPException(400, "请上传 UTF-8 编码的文本")
     filename = file.filename or "unknown"
 
-    if filename.endswith(".json"):
+    if not filename.lower().endswith((".txt", ".md", ".json")):
+        raise HTTPException(400, "仅支持 txt、md 或 json")
+    if filename.lower().endswith(".json"):
         import json as _json
         try:
             docs = _json.loads(text)
@@ -811,7 +843,11 @@ async def upload_knowledge(file: UploadFile = File(...)):
         title = filename.rsplit(".", 1)[0] if "." in filename else filename
         docs = [{"title": title, "content": text}]
 
-    count = await kb.add_documents_async(docs)
+    try:
+        validated = BatchDocInput(documents=docs)
+    except ValueError:
+        raise HTTPException(400, "请提供非空的 title 和 content")
+    count = await kb.add_documents_async([d.model_dump() for d in validated.documents])
     _tool_manager.invalidate_cache("knowledge_search")  # 知识库已更新，清除检索缓存
     total = await kb.doc_count_async()
     return {
@@ -838,6 +874,11 @@ async def run_eval(body: Optional[EvalRunInput] = None):
         raise HTTPException(503, "服务未就绪")
     from evaluation.evaluator import DEFAULT_DIALOG_CASES, DEFAULT_INTENT_CASES, IntentTestCase
 
+    if app.state.local and body and body.save_baseline:
+        raise HTTPException(400, "模拟评测不能覆盖正式基线")
+    if app.state.offline and (body is None or (body.intent_cases is None and body.dialog_cases is None)):
+        dataset = pathlib.Path(_ROOT) / "data/eval/creditlife_eval_cases.json"
+        body = EvalRunInput.model_validate_json(dataset.read_text(encoding="utf-8"))
     if body and body.intent_cases is not None:
         intent_cases = [
             IntentTestCase(
@@ -883,7 +924,22 @@ async def run_eval(body: Optional[EvalRunInput] = None):
     }
 
 
-# ── 交互式 CLI ────────────────────────────────────────────────────────────────
+# 同源工作台及兼容入口
+_frontend = pathlib.Path(_ROOT) / "frontend"
+app.mount("/console", StaticFiles(directory=_frontend / "console"), name="console")
+app.mount("/assets", StaticFiles(directory=_frontend / "dist/assets"), name="legacy-assets")
+
+
+@app.get("/", include_in_schema=False)
+async def console():
+    return FileResponse(_frontend / "console/index.html")
+
+
+@app.get("/legacy", include_in_schema=False)
+async def legacy():
+    return FileResponse(_frontend / "dist/index.html")
+
+
 async def _cli():
     print(BANNER)
     print("CreditLife CLI — 输入 quit 退出\n")

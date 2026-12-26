@@ -21,10 +21,21 @@ from typing import Any, Dict, List, Optional
 
 from anthropic import AsyncAnthropic
 
-from core.config import DEFAULT_MODEL
+from core.config import CRISIS_KEYWORDS, DEFAULT_MODEL
 from core.llm_utils import extract_text_content
 
 logger = logging.getLogger(__name__)
+
+
+def is_crisis(message: str) -> bool:
+    compact = re.sub(r"[\W_\u200b-\u200d\ufeff]+", "", message)
+    return any(word in compact for word in (*CRISIS_KEYWORDS, "自伤", "结束生命", "想死", "跳下去"))
+
+
+def asks_for_handoff(message: str) -> bool:
+    text = re.sub(r"\s+", "", message)
+    text = re.sub(r"(?:不想|不要|不用|无需|别)(?:再|给我|帮我)?(?:转接?|找)?人工(?:客服)?", "", text)
+    return bool(re.search(r"转接?人工|人工客服|找人工|找活人|人工服务|^人工[！!。]*$", text))
 
 
 class IntentCategory(Enum):
@@ -152,11 +163,13 @@ class IntentRecognizer:
         base_url: Optional[str] = None,
         model: str = DEFAULT_MODEL,
         confidence_threshold: float = 0.5,
+        offline: bool = False,
     ):
         kwargs: Dict[str, Any] = {"api_key": api_key}
         if base_url:
             kwargs["base_url"] = base_url
-        self.client    = AsyncAnthropic(**kwargs)
+        self.offline = offline
+        self.client = None if offline else AsyncAnthropic(**kwargs)
         self.model     = model
         self.threshold = confidence_threshold
         # 本地字符 n-gram 向量始终可用；如果未来客户端暴露 embeddings 资源，
@@ -180,6 +193,17 @@ class IntentRecognizer:
 
         history 格式：[{"role": "user"/"assistant", "content": "..."}]
         """
+        # 安全信号必须先于模型、缓存及向量检索。
+        crisis = is_crisis(message)
+        if crisis or asks_for_handoff(message):
+            intent = IntentCategory.ESCALATION if crisis else IntentCategory.HUMAN_HANDOFF
+            return IntentResult(
+                intent=intent, confidence=1.0, intent_group=self._intent_group(intent),
+                urgency=UrgencyLevel.CRITICAL if crisis else self._urgency(message, intent),
+                entities={}, reasoning="危机干预" if crisis else "明确要求人工处理",
+                latency_ms=0.0, source_scores={"pattern": 1.0},
+            )
+
         key = self._cache_key(message, history)
         if key in self._cache:
             self.cache_hits += 1
@@ -238,6 +262,8 @@ class IntentRecognizer:
         history: Optional[List[Dict[str, str]]],
     ) -> Dict[str, Any]:
         """策略 1：LLM 语义理解（Few-shot + 上下文）。"""
+        if self.offline:
+            return {"failed": True}
         message = self._clean_text(message)
         # 构建 Few-shot 示例
         examples = "\n".join(
@@ -257,6 +283,7 @@ class IntentRecognizer:
 如果用户问题能匹配细粒度业务意图，请优先返回细粒度意图，而不是宽泛大类。
 例如退款优先返回 refund，发票优先返回 invoice，登录故障优先返回 technical_login。
 
+        {examples}
         {ctx}
         用户消息: "{message}"
 
@@ -276,13 +303,16 @@ class IntentRecognizer:
             raw = extract_text_content(resp.content)
             s, e = raw.find("{"), raw.rfind("}") + 1
             data = json.loads(raw[s:e])
+            data["confidence"] = float(data["confidence"])
+            if not 0 <= data["confidence"] <= 1:
+                raise ValueError("意图置信度超出范围")
             try:
                 data["intent"] = IntentCategory(data["intent"])
             except ValueError:
                 data["intent"] = IntentCategory.OTHER
             return data
         except Exception as ex:
-            logger.warning(f"LLM 识别失败: {ex}")
+            logger.warning("LLM 识别失败: %s", type(ex).__name__)
             return {"intent": IntentCategory.OTHER, "confidence": 0.0, "reasoning": "LLM 失败", "failed": True}
 
     async def _embedding_recognize(self, message: str) -> Dict[str, Any]:
@@ -305,32 +335,38 @@ class IntentRecognizer:
     def _pattern_recognize(self, message: str) -> Dict[str, Any]:
         """策略 3：关键词模式匹配（同步，零延迟兜底）。"""
         msg = message.lower()
+        if re.search(r"(?:借款|贷款|借的钱|放款).{0,12}(?:没|未|何时|什么时候)(?:有|能)?到(?:账|卡)", msg) and not re.search(r"冒用|没借过|冒名|还款|退款", msg):
+            return {"intent": IntentCategory.ORDER_STATUS, "confidence": 0.75}
+        if re.search(r"(?:通讯录|联系人).{0,8}(?:骚扰|打爆|轮番打)|(?:骚扰|打爆|轰炸).{0,8}(?:通讯录|联系人)", msg):
+            return {"intent": IntentCategory.COMPLAINT, "confidence": 0.8}
         specific_patterns = {
-            IntentCategory.HUMAN_HANDOFF: ["转人工", "人工客服", "找人工", "找活人"],
             IntentCategory.ORDER_STATUS: ["订单状态", "发货了吗", "处理到哪", "order status",
-                                          "申请进度", "办卡进度", "审批进度", "批下来", "放款", "办到哪", "审批到哪", "什么时候能批"],
+                                          "申请进度", "办卡进度", "审批进度", "批下来", "放款", "办到哪", "审批到哪", "什么时候能批", "到哪一步"],
             IntentCategory.LOGISTICS: ["物流", "快递", "配送", "运单", "delivery", "shipping",
-                                       "寄到", "挂号信", "邮寄", "什么时候能寄"],
-            IntentCategory.REFUND: ["退款", "退货", "refund", "return", "利息能退", "结清"],
+                                       "寄出", "寄到", "挂号信", "邮寄", "什么时候能寄"],
+            IntentCategory.REFUND: ["退款", "退货", "refund", "return", "利息能退", "退息"],
             IntentCategory.INVOICE: ["发票", "抬头", "税号", "invoice", "回单", "凭证", "结清证明", "借据"],
             IntentCategory.PAYMENT_ISSUE: ["重复扣款", "多扣", "支付失败", "扣费", "payment failed",
-                                           "扣款失败", "扣了两次", "未入账", "扣错"],
+                                           "扣款失败", "扣了两次", "未入账", "扣错", "重复扣", "没扣款成功", "扣了我两次"],
             IntentCategory.ACCOUNT_SECURITY: ["被盗", "异常登录", "重置密码", "两步验证", "安全",
-                                              "盗刷", "冒用", "冒名", "没借过", "被冻结", "身份借"],
-            IntentCategory.TECHNICAL_LOGIN: ["无法登录", "登录失败", "401", "验证码"],
-            IntentCategory.TECHNICAL_CRASH: ["崩溃", "闪退", "500", "报错", "crash"],
+                                              "盗刷", "冒用", "冒名", "没借过", "被冻结", "身份借", "身份证丢", "不是我在刷", "非本人交易"],
+            IntentCategory.TECHNICAL_LOGIN: ["无法登录", "登录失败", "登录不上", "登不上", "密码错误", "验证码"],
+            IntentCategory.TECHNICAL_CRASH: ["崩溃", "闪退", "一直转圈", "报错", "crash"],
         }
+        code = re.search(r"(?<!\d)(401|500)(?!\d|\s*(?:元|块|美元|万))", msg)
+        if code:
+            return {"intent": IntentCategory.TECHNICAL_LOGIN if code.group(1) == "401" else IntentCategory.TECHNICAL_CRASH, "confidence": 0.6}
         generic_patterns = {
-            IntentCategory.ESCALATION: ["投诉", "经理", "supervisor",
+            IntentCategory.ESCALATION: ["经理", "supervisor",
                                         "轻生", "跳楼", "不想活", "自残", "自杀", "逼死", "12378", "银保监"],
             IntentCategory.COMPLAINT:  ["太差", "糟糕", "horrible", "等了很久",
-                                        "催收", "骚扰", "打给我家里"],
-            IntentCategory.QUERY:      ["?", "？", "怎么", "什么", "status"],
-            IntentCategory.REQUEST:    ["帮我", "需要", "please", "help", "协商还款", "延期", "宽限"],
+                                        "投诉", "催收", "骚扰", "打给我家里"],
+            IntentCategory.REQUEST:    ["帮我", "需要", "please", "help", "协商还款", "延期", "宽限", "结清", "挂失"],
             IntentCategory.GREETING:   ["你好", "嗨", "hello", "hi"],
-            IntentCategory.BILLING:    ["退款", "扣款", "发票", "refund", "罚息", "利息怎么算", "逾期"],
+            IntentCategory.BILLING:    ["退款", "扣款", "发票", "refund", "罚息", "利息", "逾期", "还不上", "账单", "还款", "年费", "分期"],
             IntentCategory.TECHNICAL:  ["崩溃", "报错", "error", "crash"],
             IntentCategory.ACCOUNT:    ["密码", "邮箱", "账户", "password", "改成"],
+            IntentCategory.QUERY:      ["利率", "积分", "征信", "权益", "status"],
         }
 
         best_cat, best_score = self._best_pattern_match(msg, specific_patterns)
@@ -338,6 +374,8 @@ class IntentRecognizer:
             return {"intent": best_cat, "confidence": best_score}
 
         best_cat, best_score = self._best_pattern_match(msg, generic_patterns)
+        if best_cat == IntentCategory.OTHER and any(w in msg for w in ("怎么", "什么", "哪里", "多久")):
+            return {"intent": IntentCategory.QUERY, "confidence": 0.5}
         return {"intent": best_cat, "confidence": best_score}
 
     # ── 投票合并 ──────────────────────────────────────────────────────────────
@@ -350,11 +388,15 @@ class IntentRecognizer:
             "pattern": float(pat.get("confidence", 0.0) or 0.0),
         }
         if llm.get("failed"):
-            if emb.get("intent") != IntentCategory.OTHER and emb.get("confidence", 0.0) > 0:
+            # 哈希向量几乎总有非零近邻，弱匹配不得覆盖明确业务词。
+            if (source_scores["embedding"] >= max(self.threshold, 0.65)
+                    and pat.get("intent") not in _SPECIFIC_INTENTS):
                 return emb["intent"], source_scores["embedding"], source_scores
-            if pat.get("intent") != IntentCategory.OTHER and pat.get("confidence", 0.0) > 0:
+            if pat.get("intent") != IntentCategory.OTHER and source_scores["pattern"] >= self.threshold:
                 return pat["intent"], source_scores["pattern"], source_scores
-            return IntentCategory.OTHER, 0.0, source_scores
+            if source_scores["embedding"] >= self.threshold:
+                return emb["intent"], source_scores["embedding"], source_scores
+            return IntentCategory.OTHER, source_scores["embedding"], source_scores
 
         if self._embedding_enabled:
             weights = [(llm, 0.7), (emb, 0.2), (pat, 0.1)]
@@ -466,12 +508,12 @@ class IntentRecognizer:
         return UrgencyLevel.LOW
 
     def _cache_key(self, message: str, history: Optional[List[Dict[str, str]]] = None) -> str:
-        payload = {"message": self._clean_text(message)[:200]}
+        payload = {"message": self._clean_text(message)}
         if history:
             payload["history"] = [
                 {
                     "role": self._clean_text(item.get("role", ""))[:20],
-                    "content": self._clean_text(item.get("content", ""))[:160],
+                    "content": self._clean_text(item.get("content", "")),
                 }
                 for item in history[-3:]
             ]

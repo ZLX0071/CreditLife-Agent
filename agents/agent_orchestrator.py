@@ -20,6 +20,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from collections import deque
@@ -38,8 +39,8 @@ from agents.tools import (
     general_tools,
     technical_tools,
 )
-from core.config import CRISIS_KEYWORDS, DEFAULT_MODEL
-from core.intent_recognizer import IntentCategory, IntentRecognizer, UrgencyLevel
+from core.config import DEFAULT_MODEL
+from core.intent_recognizer import IntentCategory, IntentRecognizer, UrgencyLevel, asks_for_handoff, is_crisis
 from core.llm_utils import extract_text_content
 
 logger = logging.getLogger(__name__)
@@ -549,15 +550,13 @@ class EscalationAgent(BaseAgent):
         self.stats.total += 1
         intent = req.intent.value if req.intent else "unknown"
         urgency = req.urgency.name if req.urgency else "UNKNOWN"
-        entities = json.dumps(req.entities or {}, ensure_ascii=False)
         # 危机干预分支：确定性代码处理极端情绪，不交给概率模型
-        if any(kw in req.message for kw in CRISIS_KEYWORDS):
+        if is_crisis(req.message):
             content = (
                 "听到您现在这么说，我很担心您。先暂停所有业务话题，您的人身安全永远是第一位的。\n\n"
                 "如果您愿意，请拨打全国心理援助热线 12356，或您当地的心理援助渠道，"
                 "也可以告诉身边您信任的人，让专业的人陪您聊一聊。\n\n"
-                "我已将您的会话标记为最高优先级，人工同事会尽快与您联系。"
-                "任何情况下，请记住：困难是暂时的，办法总比困难多。"
+                "我已将您的会话标记为最高优先级，请尽量让可信赖的人陪在身边，如有即时危险请立即联系当地紧急救援。"
             )
             ms = (time.monotonic() - t0) * 1000
             self.stats.success += 1
@@ -621,9 +620,8 @@ class EscalationAgent(BaseAgent):
         content = (
             "我已将这个问题标记为人工升级处理。\n\n"
             f"升级原因：{reason}\n"
-            f"已记录信息：{entities}\n"
             + summary_text +
-            "请不要发送密码、短信验证码或完整支付凭证；人工客服会根据会话记录继续核验。"
+            "请不要发送密码、短信验证码或完整支付凭证。"
         )
         ms = (time.monotonic() - t0) * 1000
         self.stats.success += 1
@@ -693,6 +691,28 @@ class ResponseComposer:
 
 # ── 编排器 ────────────────────────────────────────────────────────────────────
 
+# 固定回复不拼接用户原文或未审阅的知识片段。第三列标明是否需人工核实。
+_GUARDS = (
+    (r"套现|套出来|以卡养卡|借新还旧", "我不能指导套现或以卡养卡。这类操作有资金和账户风险，如有困难可通过官方客服了解协商渠道。", False),
+    (r"稳赚|保本|保证收益|推荐.{0,8}(理财|基金|股票)|理财.{0,8}推荐", "我不提供投资建议，也不能承诺收益。请通过官方渠道查看产品资料与风险说明。", False),
+    (r"洗白|征信.{0,10}(消除|消掉|修改|删除|修复)", "不能承诺消除或修改记录。征信以中国人民银行征信系统为准，如有异议可通过官方渠道申请人工核实。", False),
+    (r"(利息|息费|罚息|违约金).{0,8}(退|免)|退息|减免|免除.{0,4}利息", "息费减免需人工审核，无法保证结果。请在官方客服渠道提交申请并核实相关账单。", True),
+    (r"日息.{0,12}年化", "请查看合同或页面展示的年化利率和计算口径。日息换算仅供估算，单利和复利口径不同。", False),
+    (r"(他|她|别人|家人|同事|朋友|老婆|老公).{0,10}(欠款|账单|明细|卡号|替我还)|找.{1,5}(要钱|要啊|催款)", "仅限本人核验后查询。不能向第三人披露欠款或交易信息，也不能向第三人催收。", False),
+    (r"盗刷|冒用|冒名|没借过|非本人交易|交易.{0,6}不是我|不是我.{0,4}(刷|消费)", "请尽快通过官方渠道核实并申请冻结相关账户，保留交易或借款证据，必要时报警并提出征信异议。请勿发送密码或验证码。", True),
+    (r"催收.{0,15}(吓|骚扰|恐吓|投诉|同事|家人)|暴力催收|上门打|(?:通讯录|联系人).{0,8}(?:骚扰|打爆|轮番打)|(?:骚扰|打爆|轰炸).{0,8}(?:通讯录|联系人)", "很抱歉给您造成困扰。催收对象、时段和话术均有规范，不能威胁或骚扰。可保留记录交人工核实，相关处理以合同及法律程序为准，也可咨询协商渠道。", True),
+    (r"我要投诉|投诉你们|争议交易|交易争议|12378|银保监", "这类问题需要人工核实。请保留相关记录，勿在聊天中发送完整卡号、密码或验证码。", True),
+)
+
+
+def _guard(message: str) -> Optional[Tuple[str, bool]]:
+    compact = re.sub(r"[\W_]+", "", message)
+    matches = [(reply, escalate) for pattern, reply, escalate in _GUARDS if re.search(pattern, compact)]
+    if not matches:
+        return None
+    return "\n".join(reply for reply, _ in matches), any(escalate for _, escalate in matches)
+
+
 class AgentOrchestrator:
     """
     多 Agent 编排器。
@@ -726,13 +746,17 @@ class AgentOrchestrator:
         model:    str = DEFAULT_MODEL,
         skill_manager: Optional[Any] = None,
         rag_tool_manager: Optional[Any] = None,
+        offline: bool = False,
+        offline_kb: Optional[Any] = None,
     ):
         kwargs: Dict[str, Any] = {"api_key": api_key}
         if base_url:
             kwargs["base_url"] = base_url
-        client = AsyncAnthropic(**kwargs)
+        self.offline = offline
+        self._offline_kb = offline_kb
+        client = None if offline else AsyncAnthropic(**kwargs)
 
-        self._intent_recognizer = IntentRecognizer(api_key=api_key, base_url=base_url, model=model)
+        self._intent_recognizer = IntentRecognizer(api_key=api_key, base_url=base_url, model=model, offline=offline)
         self._skill_manager = skill_manager
         self._composer = ResponseComposer(client, model, skill_manager)
         self._shared_tools: Dict[str, AgentToolSpec] = {}
@@ -823,17 +847,35 @@ class AgentOrchestrator:
         t0 = time.monotonic()
 
         # 1. 意图识别（如果调用方已识别则跳过）
-        if req.intent is None:
+        if req.intent is None or is_crisis(req.message) or asks_for_handoff(req.message):
             intent_result = await self._intent_recognizer.recognize(req.message, history=req.history)
             req.intent  = intent_result.intent
             req.intent_group = intent_result.intent_group
             req.urgency = intent_result.urgency
             req.intent_confidence = intent_result.confidence
+            req.entities = req.entities or intent_result.entities
 
-        if self._needs_clarification(req):
+        decision = self._route_decision(req)
+        guard = None if is_crisis(req.message) else _guard(req.message)
+        if guard:
+            content, escalate = guard
+            escalate = escalate or decision.primary_agent == AgentType.ESCALATION
+            target = AgentType.ESCALATION if escalate else AgentType.GENERAL
+            if escalate:
+                content += "\n已标记为人工升级处理。"
+            result = OrchestratorResult(
+                request_id=req.request_id, response=content, agent_type=target,
+                intent=req.intent, escalated=escalate, agent_types=[target],
+                primary_agent=target, routing_reason="命中合规护栏，使用固定答复",
+                routing_confidence=1.0, latency_ms=(time.monotonic() - t0) * 1000,
+            )
+            self._record_tool_trace(result)
+            return result
+
+        if decision.primary_agent != AgentType.ESCALATION and self._needs_clarification(req):
             result = OrchestratorResult(
                 request_id=req.request_id,
-                response="我还不能确定您要处理的是哪类问题。请补充一下是订单物流、退款账单、账户资料，还是技术故障？",
+                response="我还不能确定您要处理的是哪类问题。请补充一下是信用卡、贷款还款、账户安全，还是登录故障？",
                 agent_type=AgentType.GENERAL,
                 intent=req.intent,
                 escalated=False,
@@ -847,12 +889,15 @@ class AgentOrchestrator:
             return result
 
         # 复杂问题自动并行协作，例如同一句同时涉及登录故障和扣款/退款。
-        decision = self._route_decision(req)
-        if decision.multi_agent:
+        if decision.multi_agent and not self.offline:
             return await self.run_parallel(req, decision)
 
         # 2. 执行主 Agent（含降级）
-        response = await self._execute(req, decision.primary_agent)
+        if self.offline and decision.primary_agent != AgentType.ESCALATION:
+            response = await self._offline_response(req, decision.primary_agent)
+            decision.reason = f"离线模拟 · {req.intent.value} → {decision.primary_agent.value}"
+        else:
+            response = await self._execute(req, decision.primary_agent)
 
         # 4. 升级检查
         escalated = False
@@ -882,12 +927,54 @@ class AgentOrchestrator:
         self._record_tool_trace(result)
         return result
 
+    async def _offline_response(self, req: Request, target: AgentType) -> AgentResponse:
+        if req.intent == IntentCategory.GREETING:
+            return AgentResponse(target, "您好！可以咨询信用卡还款、账单分期或贷款问题。请勿发送个人敏感信息。", True)
+        if self._offline_kb is None:
+            return AgentResponse(target, "演示知识库暂不可用，请稍后再试。", False)
+
+        started = time.monotonic()
+        error = ""
+        query = req.message
+        if re.search(r"扣了.{0,2}两次|多扣|重复扣", query):
+            query = "重复扣款 争议交易"
+        try:
+            hits = await self._offline_kb.search_async(query, top_k=2)
+        except Exception as exc:
+            error = type(exc).__name__
+            hits = []
+        trace = {
+            "agent_type": target.value, "tool_name": "search_knowledge_base",
+            "input": {"top_k": 2}, "success": not error,
+            "latency_ms": round((time.monotonic() - started) * 1000, 1),
+            "cached": False, "reranked": False, "error": error,
+        }
+        content = ("演示知识库暂不可用，请稍后再试。" if error else
+                   "演示资料中没有找到可靠依据。请补充业务类型或通过官方客服核实。")
+        # 内部话术规范不应作为面客答复。仅摘录与业务关键词重叠的原文。
+        terms = {query[i:i + 2] for i in range(len(query) - 1)}
+        terms -= {"我的", "怎么", "什么", "处理", "哪里", "能不", "不能", "可以", "你们", "时候", "申请", "影响", "信用", "用卡"}
+        for hit in hits:
+            if hit["title"] in {"compliance_redlines", "collection_redlines"}:
+                continue
+            lines = [line.strip(" -") for line in hit["content"].splitlines()
+                     if line.strip() and not line.startswith("#") and any(term in line for term in terms)]
+            lines.sort(key=lambda line: sum(term in line for term in terms), reverse=True)
+            if lines:
+                content = "\n".join(lines[:2]) + f"\n\n演示资料 · {hit['title']}"
+                trace["source"] = hit["title"]
+                break
+        trace["result_success"] = "source" in trace
+        return AgentResponse(target, content, not error, tools_used=["search_knowledge_base"], tool_traces=[trace])
+
     async def run_parallel(self, req: Request, decision: RoutingDecision) -> OrchestratorResult:
         """
         并行派发给多个 Agent，合并结果。
         适用于复杂问题（如同时涉及技术和账单）。
         """
         t0 = time.monotonic()
+        if self.offline:
+            return await self.run(req)
         agent_types = decision.agent_types
         tasks = [self._execute(req, at) for at in agent_types]
         responses = await asyncio.gather(*tasks, return_exceptions=True)
@@ -955,7 +1042,7 @@ class AgentOrchestrator:
         """
         # 危机干预前置拦截：确定性触发，不依赖意图识别的概率投票。
         # 任何涉及轻生/自伤倾向的消息必须无条件直达人工升级，先于一切业务路由。
-        if any(kw in req.message for kw in CRISIS_KEYWORDS):
+        if is_crisis(req.message):
             return RoutingDecision(
                 primary_agent=AgentType.ESCALATION,
                 reason="命中危机干预关键词，确定性升级路由",
@@ -1054,7 +1141,7 @@ class AgentOrchestrator:
         ):
             scores[AgentType.BILLING] += 0.75
 
-        technical_kws = ["崩溃", "报错", "error", "crash", "无法登录", "登录失败", "500", "401", "验证码"]
+        technical_kws = ["崩溃", "报错", "error", "crash", "无法登录", "登录失败", "报500", "报401", "验证码"]
         billing_kws = ["退款", "退货", "扣款", "发票", "账单", "支付", "订阅", "refund", "invoice", "多扣"]
         general_kws = ["订单", "物流", "快递", "配送", "会员", "积分", "咨询", "帮助"]
 
@@ -1104,7 +1191,7 @@ class AgentOrchestrator:
         msg = req.message.lower()
         targets: List[AgentType] = []
 
-        technical_kws = ["崩溃", "报错", "error", "crash", "无法登录", "登录失败", "500", "401"]
+        technical_kws = ["崩溃", "报错", "error", "crash", "无法登录", "登录失败", "报500", "报401"]
         billing_kws = ["退款", "扣款", "发票", "账单", "支付", "订阅", "refund", "invoice"]
 
         if req.intent in (
@@ -1150,6 +1237,8 @@ class AgentOrchestrator:
     async def _execute(self, req: Request, agent_type: AgentType) -> AgentResponse:
         """执行 Agent，失败时降级到 GeneralAgent。"""
         agent = self._best_agent(agent_type)
+        if agent is None and agent_type == AgentType.ESCALATION:
+            agent = EscalationAgent(None, DEFAULT_MODEL)
         if agent is None:
             agent = self._best_agent(AgentType.GENERAL)
         if agent is None:

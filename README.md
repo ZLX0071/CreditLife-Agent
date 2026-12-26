@@ -10,6 +10,20 @@
 
 ---
 
+## 本地离线工作台
+
+使用 Python 3.11，首次安装依赖需要软件包源。启动时不需要模型密钥、Docker、Redis 或 ChromaDB。
+
+```bash
+python3.11 -m venv .venv
+.venv/bin/python -m pip install -r requirements-offline.txt
+CREDITLIFE_OFFLINE=1 .venv/bin/python -m uvicorn api.main:app --host 127.0.0.1 --port 18761
+```
+
+打开 [信贷工作台](http://127.0.0.1:18761/)，右上角确认“离线模拟”。仅输入测试数据。会话、工单与导入的知识在进程退出时清空。配置了 `CREDITLIFE_API_KEY` 时点击右上角填写。旧版入口为 `/legacy`。在线部署仍需完整 `requirements.txt` 和既有外部服务配置。
+
+运行 `.venv/bin/python -m scripts.eval_offline` 复测本地规则。离线模式摘录演示资料，人工接管只创建本地记录，评测不使用模型裁判。详见 [本轮审查与验证](REVIEW.md)。
+
 ## 1. Product Problem｜业务痛点
 
 银行 AI 客服的当前状态是"**答得出，但答得不合规**"：
@@ -60,7 +74,7 @@ flowchart TD
 
 ```mermaid
 flowchart TB
-    user["用户"] --> fe["调试前端<br/>localhost:5173"]
+    user["用户"] --> fe["调试前端<br/>localhost:18761"]
     fe --> app["FastAPI 主应用"]
     app --> orch["AgentOrchestrator<br/>路由决策 + 危机干预前置"]
     orch --> agents["四类 Agent<br/>账单/技术/综合接待/人工交接"]
@@ -189,7 +203,7 @@ stateDiagram-v2
 git clone https://github.com/ZLX0071/CreditLife-Agent && cd CreditLife-Agent
 cp .env.example .env   # 填入 Anthropic 协议兼容的模型 API Key
 docker compose up -d --build
-# 浏览器打开 http://localhost:5173（对话控制台）或 http://localhost:8000/docs（API 调试）
+# 浏览器打开 http://localhost:18761（对话控制台）或 http://localhost:8000/docs（API 调试）
 ```
 
 ## 11. Limitations｜诚实缺口
@@ -200,7 +214,7 @@ docker compose up -d --build
 - **SQLite 单写者**——运行时层在单机部署下正确；多实例水平扩展需切换 PostgreSQL（接口已按可替换设计）；
 - **执行锁无心跳续租**——长调用依赖 TTL（180s，约为当前最坏延迟的 7 倍）自动失效，不支持超长任务；
 - **无限流中间件**——认证已有，但单 Key 维度的限流/配额未实现；
-- **前端仅构建产物**——`frontend/dist` 可运行但源码不在仓库，不可审计；
+- **前端** 新工作台源码在 `frontend/console`，旧版 `frontend/dist` 仅保留构建产物。
 - **延迟超标**——RAG 业务问答实测 **17-23s**（寒暄 5-8s），归因约 65% 在长文本生成本身，超出 PRD ≤10s 的护栏目标，优化方案见 Roadmap。
 
 诚实声明的其他口径：评测中途模型由 qwen-plus 切换至同系列快照 qwen-plus-latest（已在评测报告披露）；历史评测记录中的品牌词已统一替换；业务规则为演示用通用表述，不对应任何真实金融机构。

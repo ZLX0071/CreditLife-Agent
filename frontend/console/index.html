@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CreditLife · 信贷客服工作台</title>
+<link rel="stylesheet" href="/console/style.css">
+<link rel="icon" href="data:,">
+<script defer src="/console/app.js"></script>
+<body>
+<header>
+<strong><svg width="33" height="33" viewBox="0 0 40 40" fill="none" stroke-width="6"><path stroke="#51e2bd" d="M34 11H18a10 10 0 0 0 0 20h7"/><path stroke="white" d="M6 29h16a10 10 0 0 0 0-20h-7" transform="rotate(-45 20 20)"/></svg>CreditLife</strong>
+<nav><button aria-current="page">对话调试</button><button>人工工单</button><button>知识库</button><button>评测</button><button>运行状态</button></nav>
+<button id="settings" title="连接设置">连接中…</button>
+</header>
+<main>
+<section>
+<div class="bar"><h1>客服对话</h1><button id="reset">＋ 新会话</button></div>
+<div class="grid">
+<div id="chat">
+<div id="stream" aria-live="polite">
+<div id="intro">
+<svg width="170" height="111" viewBox="0 0 200 130" aria-hidden="true">
+<defs><linearGradient id="ink" x2="1" y2="1"><stop stop-color="#18877c"/><stop offset="1" stop-color="#083f47"/></linearGradient>
+<clipPath id="clip"><rect width="121" height="75" rx="11"/></clipPath></defs>
+<g transform="translate(27 28) rotate(-13)"><rect fill="#91e4cb" width="122" height="75" rx="11"/><path stroke="#4ebeaa" stroke-width="12" d="M0 22h122"/></g>
+<g transform="translate(57 30) rotate(9)" clip-path="url(#clip)"><rect width="121" height="75" fill="url(#ink)"/>
+<g id="waves" stroke="#8ceacc" fill="none" stroke-width=".65"></g>
+<rect x="14" y="17" width="21" height="15" rx="4" fill="#ffe2a2"/><path stroke="#cbab68" d="M21 17v15m7 0V17m-14 8h21"/>
+<path stroke="white" stroke-width="3" stroke-dasharray="3 3" d="M15 55h24m7 0h24"/></g>
+<path fill="#e5a453" d="M178 7q1 12 12 13-11 1-12 13-1-12-12-13 11-1 12-13M22 84q1 8 8 9-7 1-8 9-1-8-8-9 7-1 8-9"/>
+</svg>
+<h2>模拟一段信贷咨询</h2>
+<p>选择场景填入示例，或直接输入客户的问题。</p>
+<div id="samples"></div>
+</div>
+</div>
+<form id="compose"><textarea aria-label="客户问题" placeholder="输入测试问题，请勿填写真实个人信息" maxlength="4000" required></textarea>
+<div><small>Enter 发送 · Shift + Enter 换行</small><button class="primary">发送 ↑</button></div></form>
+</div>
+<aside><h3>决策路径</h3><div id="path"></div><details hidden><summary>查看运行事件</summary><pre></pre></details></aside>
+</div>
+</section>
+<section hidden><div class="bar"><h1>待处理工单</h1><button id="refresh">刷新队列</button></div><div id="queue"></div></section>
+<section hidden><div class="bar"><h1>知识库</h1><span id="count"></span></div>
+<div class="grid"><article><form id="search"><input aria-label="检索词" required maxlength="1000" placeholder="搜索还款、分期、征信等规则"><button class="primary">检索</button></form><div id="results"></div></article>
+<aside><h3>添加知识</h3><form id="add"><input required placeholder="文档标题"><textarea required placeholder="输入规则正文"></textarea><button>添加文档</button></form>
+<hr><form id="upload"><input type="file" required accept=".json,.md,.txt"><button>上传文件</button></form><p>支持 UTF-8 文本、Markdown 或 JSON，最大 10 MB。</p><output></output></aside></div></section>
+<section hidden><div class="bar"><h1>回归评测</h1><button class="primary" id="run">运行评测</button></div>
+<article><p id="protocol"></p><div id="report"></div></article></section>
+<section hidden><div class="bar"><h1>运行状态</h1><button id="reload">重新加载技能</button></div><article id="status"></article></section>
+</main>
+<dialog><form method="dialog"><h3>连接设置</h3><p>使用同源 API。密钥仅在本页内存中保留。</p><input type="password" autocomplete="off" placeholder="X-API-Key（可选）"><button class="primary">应用并检查</button></form></dialog>
+<div id="error" role="alert" hidden></div>
+</body></html>

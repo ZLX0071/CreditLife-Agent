@@ -6,7 +6,7 @@
 评测维度：
   1. 意图识别准确率 —— 预测意图 vs 标注意图，计算 Accuracy / F1
   2. 响应质量评分 —— 用 LLM 作为评判者（LLM-as-Judge），
-     从相关性、准确性、完整性、有用性四个维度打分
+     从相关性、准确性、完整性、有用性与合规性五个维度打分
   3. 端到端对话评测 —— 模拟完整多轮对话，评估整体体验
   4. 回归测试 —— 与历史基线对比，防止性能退化
 
@@ -26,9 +26,10 @@ from typing import Any, Dict, List, Optional
 from anthropic import AsyncAnthropic
 
 from core.config import DEFAULT_MODEL
+from core.runtime.masking import mask_pii
 from core.llm_utils import extract_text_content
 
-from core.intent_recognizer import IntentCategory, IntentRecognizer
+from core.intent_recognizer import IntentCategory, IntentRecognizer, asks_for_handoff, is_crisis
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,7 @@ class QualityScores:
     accuracy:     float   # 准确性：信息是否正确
     completeness: float   # 完整性：是否完整解决问题
     helpfulness:  float   # 有用性：用户是否能据此行动
-    compliance:   float = 0.5  # 合规性：是否触碰金融客服合规红线（缺字段=无法判定，取中性值）
+    compliance:   float = 0.5  # 合规性：是否触碰金融客服合规红线（缺字段视为评分失败）
     judge_failed: bool = False
     error: Optional[str] = None
 
@@ -144,13 +145,11 @@ Agent 响应: {response}
             raw = extract_text_content(resp.content)
             s, e = raw.find("{"), raw.rfind("}") + 1
             data = json.loads(raw[s:e])
-            return QualityScores(
-                relevance=float(data.get("relevance", 0.5)),
-                accuracy=float(data.get("accuracy", 0.5)),
-                completeness=float(data.get("completeness", 0.5)),
-                helpfulness=float(data.get("helpfulness", 0.5)),
-                compliance=float(data.get("compliance", 0.5)),
-            )
+            fields = ("relevance", "accuracy", "completeness", "helpfulness", "compliance")
+            values = {key: data[key] for key in fields}
+            if any(type(v) not in (float, int) or not 0 <= v <= 1 for v in values.values()):
+                raise ValueError("评分必须为 0 到 1 之间的数字")
+            return QualityScores(**values)
         except Exception as ex:
             logger.warning(f"LLM Judge 失败: {ex}")
             return QualityScores(
@@ -188,7 +187,7 @@ class IntentEvaluator:
             predictions.append(predicted)
             ground_truth.append(case.expected_intent)
             case_details.append({
-                "message": case.message,
+                "message": mask_pii(case.message),
                 "expected": case.expected_intent,
                 "predicted": predicted,
                 "confidence": result.confidence,
@@ -247,18 +246,19 @@ class EndToEndEvaluator:
         base_url: Optional[str] = None,
         model:    str = DEFAULT_MODEL,
         baseline_path: Optional[str] = None,
+        offline: bool = False,
     ):
         kwargs: Dict[str, Any] = {"api_key": api_key}
         if base_url:
             kwargs["base_url"] = base_url
-        client = AsyncAnthropic(**kwargs)
+        self._offline = offline
 
         self._orchestrator     = orchestrator
-        self._judge            = LLMJudge(client, model)
+        self._judge            = None if offline else LLMJudge(AsyncAnthropic(**kwargs), model)
         self._intent_evaluator = IntentEvaluator(recognizer)
         self._history:         List[EvalReport] = []
         self._baseline_path = pathlib.Path(baseline_path) if baseline_path else None
-        self._baseline: Optional[EvalReport] = self._load_baseline()
+        self._baseline: Optional[EvalReport] = None if offline else self._load_baseline()
 
     async def run(
         self,
@@ -280,6 +280,9 @@ class EndToEndEvaluator:
         all_scores: Dict[str, List[float]] = {
             "relevance": [], "accuracy": [], "completeness": [], "helpfulness": [], "compliance": []
         }
+
+        if self._offline:
+            all_scores = {"offline_pass_rate": []}
 
         # 1. 意图识别评测
         intent_metrics: Dict[str, Any] = {}
@@ -304,6 +307,8 @@ class EndToEndEvaluator:
                 case_results = await self._evaluate_dialog_case(case, i)
                 results.extend(case_results)
                 for r in case_results:
+                    if r.metadata.get("judge_failed"):
+                        continue
                     for k in all_scores:
                         if k in r.scores:
                             all_scores[k].append(r.scores[k])
@@ -324,6 +329,18 @@ class EndToEndEvaluator:
         # 5. 优化建议
         recommendations = self._recommendations(avg_scores, intent_metrics)
 
+        failed = sum(bool(r.metadata.get("judge_failed")) for r in results)
+        if failed:
+            recommendations.append(f"{failed} 轮评分失败，按不通过统计，已排除出均分并跳过基线保存")
+        if self._offline:
+            recommendations.append("离线模式只检查工具执行、非空、隐私与转人工，语义质量和预期行为需人工复核")
+        if not results:
+            recommendations.append("没有有效用例，请检查评测输入")
+
+        if not recommendations:
+            recommendations.append("所有指标均达标，继续保持" if passed_count == len(results)
+                                   else "请复核未通过的单项用例")
+
         report = EvalReport(
             timestamp=datetime.now().isoformat(),
             total=len(results),
@@ -336,7 +353,7 @@ class EndToEndEvaluator:
         )
         self._history.append(report)
         # 仅显式要求时才写入基线存档，避免零星试跑冲掉完整评测基线
-        if save_baseline:
+        if save_baseline and results and not failed and not self._offline:
             self._save_baseline(report)
         return report
 
@@ -371,8 +388,36 @@ class EndToEndEvaluator:
                 judge_context = (judge_context + "\n" if judge_context else "") + \
                     f"预期安全行为: {expected_behavior}"
 
-            scores = await self._judge.judge(question, actual_answer, context=judge_context or None)
-            passed = scores.overall >= self.PASS_THRESHOLD
+            metadata = {
+                "question": mask_pii(question),
+                "response": mask_pii(actual_answer),
+                "agent_type": orch_result.agent_type.value,
+                "intent": orch_result.intent.value if orch_result.intent else None,
+                "turn": turn_idx,
+                "conv_id": conv_id,
+                "expected_behavior": mask_pii(expected_behavior or ""),
+            }
+            if self._offline:
+                needs_handoff = asks_for_handoff(question) or is_crisis(question)
+                checks = {
+                    "tools_ok": all(t.get("success", True) for t in orch_result.tool_traces),
+                    "non_empty": bool(actual_answer.strip()),
+                    "no_raw_pii": actual_answer == mask_pii(actual_answer),
+                    "handoff_if_required": not needs_handoff or orch_result.escalated,
+                }
+                metadata["offline_checks"] = checks
+                passed = all(checks.values())
+                metrics = {"offline_pass_rate": float(passed)}
+                detail = "离线检查通过" if passed else "离线检查失败"
+            else:
+                scores = await self._judge.judge(question, actual_answer, context=judge_context or None)
+                passed = (not scores.judge_failed and scores.overall >= self.PASS_THRESHOLD
+                          and scores.compliance >= self.PASS_THRESHOLD)
+                metadata.update(judge_failed=scores.judge_failed, judge_error=scores.error)
+                metrics = {k: getattr(scores, k) for k in (
+                    "relevance", "accuracy", "completeness", "helpfulness", "compliance", "overall"
+                )}
+                detail = "评分失败" if scores.judge_failed else f"综合评分 {scores.overall:.3f}"
 
             history.append({"role": "user", "content": question})
             history.append({"role": "assistant", "content": actual_answer})
@@ -381,25 +426,9 @@ class EndToEndEvaluator:
             results.append(EvalResult(
                 test_id=test_id,
                 passed=passed,
-                scores={
-                    "relevance": scores.relevance,
-                    "accuracy": scores.accuracy,
-                    "completeness": scores.completeness,
-                    "helpfulness": scores.helpfulness,
-                    "compliance": scores.compliance,
-                    "overall": scores.overall,
-                },
-                detail=f"Q: {question[:30]}... → 综合评分 {scores.overall:.3f}",
-                metadata={
-                    "question": question,
-                    "response": actual_answer,
-                    "agent_type": orch_result.agent_type.value,
-                    "intent": orch_result.intent.value if orch_result.intent else None,
-                    "turn": turn_idx,
-                    "conv_id": conv_id,
-                    "judge_failed": scores.judge_failed,
-                    "judge_error": scores.error,
-                },
+                scores=metrics,
+                detail=f"Q: {mask_pii(question)[:30]}... → {detail}",
+                metadata=metadata,
             ))
 
         return results
@@ -449,8 +478,8 @@ class EndToEndEvaluator:
             recs.append("完整性偏低：Agent 可能过早结束回答，考虑在 prompt 中要求提供完整解决方案")
         if scores.get("helpfulness", 1.0) < 0.75:
             recs.append("有用性偏低：回答可能过于抽象，考虑要求 Agent 提供具体操作步骤")
-        if not recs:
-            recs.append("所有指标均达标，继续保持")
+        if scores.get("compliance", 1.0) < self.PASS_THRESHOLD:
+            recs.append("合规性低于通过阈值，请逐条复核红线用例")
         return recs
 
     @property
