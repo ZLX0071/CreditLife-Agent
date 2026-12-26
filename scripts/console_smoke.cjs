@@ -50,6 +50,10 @@ async function collaboration(browser,width){
   const [alice,sam,kim]=pages
   const act=(p,action)=>p.click('[data-action='+action+']')
   await kim.fill('#queue input','坐席乙的草稿')
+  await kim.click('#queue details summary')
+  await kim.locator('#queue .transcript p').first().waitFor()
+  // A prior notification must not pause subsequent permission checks.
+  await kim.locator('#updates').evaluate(el=>el.hidden=false)
   await act(sam,'claim')
   await sam.getByText(/我已领取/).waitFor()
   await kim.bringToFront()

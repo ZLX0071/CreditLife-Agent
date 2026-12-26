@@ -53,7 +53,24 @@ async function check(browser,width){
         await box.locator('input[type=number]').fill('800')
       }
       await box.locator('input[type=checkbox]').check()
-      if(label==='分期还款')await shot(c,'plan')
+      if(label==='分期还款'){
+        await shot(c,'plan')
+        let fail
+        const pending=new Promise(resolve=>{fail=resolve})
+        await c.route('**/desk',async route=>{
+          await pending
+          await route.fulfill({status:503,json:{detail:'模拟提交中断'}})
+        },{times:1})
+        await btn.click()
+        await box.locator('textarea:disabled').waitFor()
+        assert(await box.locator('select').first().isDisabled())
+        assert(await box.locator('input[type=checkbox]').isDisabled())
+        fail()
+        await c.locator('#error',{hasText:'模拟提交中断'}).waitFor()
+        await box.locator('textarea').fill('重新核对')
+        assert(await btn.isDisabled())
+        await box.locator('input[type=checkbox]').check()
+      }
       await btn.click()
     }
     const pending=c.locator('#ledger h3',{hasText:'等待接管'})

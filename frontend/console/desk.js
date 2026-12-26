@@ -8,12 +8,18 @@ function openDesk(topic,conv){
   deskConversation=conv
   tabs[5].click()
 }
-function control(box,title,run,primary=false){
+function control(box,title,run,primary=false,validate=null){
   const b=append(box,'button',title,primary?'primary':'')
   b.onclick=async()=>{
+    const fields=validate?[...box.querySelectorAll('select,input,textarea')].filter(el=>!el.disabled):[]
+    fields.forEach(el=>el.disabled=true)
     b.disabled=true
     $('#error').hidden=true
-    try{await run()}catch(e){error(e)}finally{b.disabled=false}
+    try{await run()}catch(e){error(e)}finally{
+      fields.forEach(el=>el.disabled=false)
+      if(validate)validate()
+      else b.disabled=false
+    }
   }
   return b
 }
@@ -69,9 +75,11 @@ function statement(box,data){
     tick.type='checkbox'
     check.prepend(tick)
     const send=control(actions,'提交模拟申请',()=>changeDesk('submit',{
-      text:note.value,confirmed:tick.checked,conversation:deskConversation}),true)
-    send.disabled=true
-    tick.onchange=()=>send.disabled=!tick.checked
+      text:note.value,confirmed:tick.checked,conversation:deskConversation}),true,validate)
+    function validate(){send.disabled=!tick.checked}
+    tick.onchange=validate
+    note.oninput=()=>{tick.checked=false;validate()}
+    validate()
   }
   const plan=append(box,'article','')
   append(plan,'h3','本月分期试算')
@@ -295,7 +303,7 @@ function application(box,data){
   const send=control(a,'提交模拟申请',()=>changeDesk('submit',{
     topic,option:option.value,extra:extra?.value||'',capacity:Number(capacity?.value||0),
     text:note.value,conversation:deskConversation,confirmed:tick.checked
-  }),true)
+  }),true,validate)
   function validate(){
     send.disabled=!tick.checked||!option.value||(extra&&!extra.value)||(capacity&&!capacity.checkValidity())||!valid
   }

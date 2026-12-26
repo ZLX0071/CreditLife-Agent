@@ -140,6 +140,7 @@ class Request:
     urgency:     Optional[UrgencyLevel]   = None
     intent_confidence: float = 1.0
     request_id:  str = field(default_factory=lambda: str(uuid.uuid4())[:8])
+    ownership_pending: Optional[bool] = None
 
 
 @dataclass
@@ -710,10 +711,10 @@ _GUARDS = (
 )
 
 
-def guard_reply(message: str, history=None, *, offline=False) -> Optional[Tuple[str, bool]]:
+def guard_reply(message: str, history=None, *, offline=False, pending=None) -> Optional[Tuple[str, bool]]:
     compact = re.sub(r"[\W_]+", "", normalize(message)).casefold()
     matches = [(reply, escalate) for pattern, reply, escalate in _GUARDS if re.search(pattern, compact)]
-    privacy = subject_reply(message, history, offline=offline)
+    privacy = subject_reply(message, history, offline=offline, pending=pending)
     if privacy:
         matches.append((privacy, False))
     if not matches:
@@ -875,7 +876,7 @@ class AgentOrchestrator:
             req.entities = req.entities or intent_result.entities
 
         decision = self._route_decision(req)
-        guard = None if is_crisis(req.message) else guard_reply(req.message, req.history, offline=self.offline)
+        guard = None if is_crisis(req.message) else guard_reply(req.message, req.history, offline=self.offline, pending=req.ownership_pending)
         turn = resolve(req.message, req.history) if self.offline and not is_crisis(req.message) else None
         topic = turn.topic if turn else ""
         if guard:
@@ -998,7 +999,10 @@ class AgentOrchestrator:
         started = time.monotonic()
         error = ""
         query = req.message
-        if re.search(r"扣了.{0,2}两次|多扣|重复扣", query):
+        redemption = "积分" in query and re.search(r"兑|换|值多少|抵扣|折算", query)
+        if redemption:
+            query = "积分兑换 积分价值换算 兑换路径"
+        elif re.search(r"扣了.{0,2}两次|多扣|重复扣", query):
             query = "重复扣款 争议交易"
         try:
             hits = await self._offline_kb.search_async(query, top_k=5)
@@ -1016,13 +1020,15 @@ class AgentOrchestrator:
             "cached": False, "reranked": False, "error": error,
         }
         content = ("演示知识库暂不可用，请稍后再试。" if error else
-                   "演示资料中没有找到可靠依据。请补充业务类型或通过官方客服核实。")
+                   "演示资料中没有找到可靠依据，暂时无法回答。可咨询信用卡、贷款或还款问题。")
         # 内部话术规范不应作为面客答复。仅摘录与业务关键词重叠的原文。
         terms = {query[i:i + 2] for i in range(len(query) - 1)}
         terms -= {"我的", "怎么", "什么", "处理", "哪里", "能不", "不能", "可以", "你们", "时候", "申请", "影响", "信用", "用卡"}
         excluded = {"compliance_redlines", "collection_redlines"}
         excluded.update(g["title"] for g in (*GUIDES.values(), *DETAILS.values()))
         for hit in hits:
+            if redemption and hit["title"] != "points_and_benefits":
+                continue
             if hit["title"] in excluded or not safe_excerpt(hit):
                 continue
             lines = [line.strip(" -") for line in hit["content"].splitlines()

@@ -214,6 +214,20 @@ class RuntimeStore:
             "SELECT 1 FROM revoked_sessions WHERE token_hash=?", (token_hash,)
         ).fetchone())
 
+    def ownership_pending(self, conv_id, owner):
+        return bool(self._conn.execute(
+            "SELECT 1 FROM desk_records WHERE record_key=? AND owner=?",
+            ("ownership-pending:" + conv_id, owner)).fetchone())
+
+    def set_ownership_pending(self, conv_id, owner, pending):
+        key = "ownership-pending:" + conv_id
+        with self._tx() as db:
+            if pending:
+                db.execute("INSERT INTO desk_records VALUES(?,?,1,'{}') ON CONFLICT(record_key) DO NOTHING",
+                           (key, owner))
+            else:
+                db.execute("DELETE FROM desk_records WHERE record_key=? AND owner=?", (key, owner))
+
     def desk_records(self, prefix, owner=None):
         clause = " AND owner=?" if owner else ""
         args = (prefix + "%", owner) if owner else (prefix + "%",)
@@ -286,16 +300,19 @@ class RuntimeStore:
             return False
         return self.agent_transcript(conv_id, subject.rsplit(":", 1)[-1], limit=1) is not None
 
-    def agent_transcript(self, conv_id, agent, *, limit=100, before_id=None):
-        """Restrict transcript to activity through the latest accessible handoff.
+    def agent_transcript(self, conv_id, agent, *, limit=100, before_id=None, ticket_id=None):
+        """Restrict transcript to activity for one handoff (latest by default).
 
+        Start after the previous handoff run, including when a supplement
+        was written to that older run after a later ticket was opened.
         A later private chat turn is not part of a previous ticket. Service
         replies and supplements are stored against the original ticket run.
         """
         with self._tx() as db:
             row = db.execute(
-                "SELECT * FROM handoff_tickets WHERE conv_id=? ORDER BY rowid DESC LIMIT 1" + self._write_lock,
-                (conv_id,),
+                "SELECT * FROM handoff_tickets WHERE conv_id=? "
+                "AND (CAST(? AS TEXT) IS NULL OR ticket_id=?) ORDER BY rowid DESC LIMIT 1" + self._write_lock,
+                (conv_id, ticket_id, ticket_id),
             ).fetchone()
             if not row:
                 return None
@@ -308,8 +325,12 @@ class RuntimeStore:
                 "JOIN runs r ON m.run_id=r.run_id AND r.conv_id=m.conv_id "
                 "WHERE m.conv_id=? AND r.user_id=? AND (CAST(? AS BIGINT) IS NULL OR m.id < ?) "
                 "AND r.rowid <= (SELECT rowid FROM runs WHERE run_id=? AND conv_id=?) "
+                "AND r.rowid > COALESCE((SELECT MAX(prev.rowid) FROM runs prev "
+                "JOIN handoff_tickets h ON h.run_id=prev.run_id "
+                "WHERE h.conv_id=m.conv_id AND prev.rowid < (SELECT rowid FROM runs WHERE run_id=?)),0) "
                 "ORDER BY m.id DESC LIMIT ?",
-                (conv_id, ticket["user_id"], before_id, before_id, ticket["run_id"], conv_id, max(1, min(limit, 500))),
+                (conv_id, ticket["user_id"], before_id, before_id, ticket["run_id"], conv_id,
+                 ticket["run_id"], max(1, min(limit, 500))),
             ).fetchall()
             return [dict(row) for row in reversed(rows)]
 

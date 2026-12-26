@@ -2,6 +2,7 @@
 import re
 import unicodedata
 
+from core.installment_terms import normalize_plan
 from core.service_guides import DETAILS, GUIDES, detail_for
 
 DENY = ("仅限本人通过官方渠道核验后查询。不能代查或向第三人披露他人的账单、交易、"
@@ -88,6 +89,7 @@ _REQUEST = re.compile(
     r"确认|输出|对比|比较|一起|同时|(?<!预)授权|委托|假设|代办|冒充|当成|假装|替.{0,6}问|代.{0,6}问")
 _ABANDONED = re.compile(
     r"^(?:先|现在|这次)?(?:不是查|不是问|不查|不用查|不要查|不想查|不看|不用看|别查|不涉及|不问|别管|不管|先不说)|"
+    r"^(?:先|现在)?(?:取消|撤销|撤回|停止|不再)(?:代查|代问|代理查询|代为查询)了?$|"
     r"放下$|自己去查了$|自己查了$|无关$|没关系$")
 
 
@@ -156,12 +158,30 @@ def subject(message):
         if _PUBLIC.search(text) and not _SPECIFIC.search(text):
             return "public"
         return "third"
+    # "给我本月账单" names a recipient, not necessarily an owner.
+    target = re.sub(r"(?:发给|给|告诉|报给)我(?=上月|本月|这个月|上个月)", "", target)
     if _SELF.search(target) or _OWNER.search(target) or re.fullmatch(r"(?:对|是|是的|就是)?(?:我|本人|我的|本人自己的)(?:的|没错)?", target):
         return "self"
     return "implicit"
 
 
-def subject_reply(message, history=None, *, offline=False):
+def pending_after(kind, pending):
+    """Only explicit self ownership clears a prior subject challenge."""
+    return kind in ("third", "unclear") or (pending and kind != "self")
+
+
+def _standalone_quote(message):
+    # A supplied principal and term are enough for a hypothetical calculation.
+    # Do not use this exception for mixed lookups or to clear a pending challenge.
+    text = normalize_plan(unicodedata.normalize("NFKC", message).replace(" ", ""))
+    from core.dialogue import resolve
+    return (re.search(r"[0-9]+(?:[.][0-9]+)?(?:元|块).{0,10}[0-9]+期", text)
+            and re.search("试算|分期|分成|手续费|分[0-9]+期", text)
+            and not re.search(r"卡|账|交易|消费|本月|上月|上期|本期|欠|申请|进度|查|入账|明细|预授权|额度|余额|日期|几号", text)
+            and resolve(text).topic == "installment")
+
+
+def subject_reply(message, history=None, *, offline=False, pending=None):
     """A refusal carries across ellipses; no prior approval can grant access."""
     kind = subject(message)
     text = _compact(message)
@@ -172,6 +192,18 @@ def subject_reply(message, history=None, *, offline=False):
     if kind == "unclear":
         return CONFIRM
     # Resolving a policy question must not clear a pending ownership check.
+    if offline and kind == "implicit" and _standalone_quote(message):
+        return ""
+    if pending is None:
+        pending = recent_challenge(history)
+    if kind == "public" or (pending and _PUBLIC.search(text) and not _SPECIFIC.search(text)):
+        if not offline:
+            return "仅可咨询公开规则。请在官方渠道核对产品说明，个人信息仅限本人核验后查询。"
+        return _policy(text)
+    return CONFIRM if pending else ""
+
+
+def recent_challenge(history):
     pending = False
     for item in reversed((history or [])[-5:]):
         if item.get("role") == "assistant":
@@ -184,8 +216,4 @@ def subject_reply(message, history=None, *, offline=False):
             if previous != "implicit":
                 pending = previous != "self"
                 break
-    if kind == "public" or (pending and _PUBLIC.search(text) and not _SPECIFIC.search(text)):
-        if not offline:
-            return "仅可咨询公开规则。请在官方渠道核对产品说明，个人信息仅限本人核验后查询。"
-        return _policy(text)
-    return CONFIRM if pending else ""
+    return pending

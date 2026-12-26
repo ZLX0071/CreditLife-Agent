@@ -258,7 +258,7 @@ function transcript(article,t){
   async function load(){
     earlier.disabled=true
     try{
-      const params=new URLSearchParams({limit:21})
+      const params=new URLSearchParams({limit:21,ticket_id:t.ticket_id})
       if(before)params.set('before_id',before)
       const {messages}=await api('/conversations/'+encodeURIComponent(t.conv_id)+'/messages?'+params)
       const page=messages.slice(-20)
@@ -352,7 +352,7 @@ function ticket(t,notice=''){
 // Compare the loaded window without replacing focused controls or open history.
 let polling=false
 async function checkQueue(){
-  if(!key||polling||pages[1].hidden||document.hidden||!activeFilters||!$('#updates').hidden)return
+  if(!key||polling||pages[1].hidden||document.hidden||!activeFilters)return
   const id=generation
   polling=true
   try{
@@ -377,7 +377,6 @@ async function checkQueue(){
       })
       if(changed||(i+100>=cards.length&&((items.length>batch.length)===$('#more').hidden))){
         $('#updates').hidden=false
-        return
       }
     }
   }catch(e){

@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field
 from api import desk
 from core.config import DEFAULT_MODEL
 from core.intent_recognizer import is_crisis as detect_crisis
-from core.query_subject import DENY, CONFIRM, subject_reply
+from core.query_subject import DENY, CONFIRM, subject_reply, subject, pending_after, recent_challenge
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from core.runtime import (
@@ -594,8 +594,13 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
         ] if mem_ctx.recent_messages else None
 
         restricted = ""
+        pending = None
+        next_pending = None
         if who and not detect_crisis(req.message):
-            restricted = subject_reply(req.message, history, offline=request.app.state.offline)
+            saved = await run_in_threadpool(_runtime.ownership_pending, conv_id, req.user_id)
+            pending = saved or recent_challenge(history)
+            next_pending = pending_after(subject(req.message), pending)
+            restricted = subject_reply(req.message, history, offline=request.app.state.offline, pending=pending)
         intent_result = await _orchestrator.recognize_intent(req.message, history=history)
 
         # 修订意见回流：会话内有带修订意见的 pending 工单时，本轮运行自动
@@ -637,6 +642,7 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
             conv_id=conv_id,
             context=full_context,
             history=history,
+            ownership_pending=pending,
             entities=intent_result.entities,
             intent=intent_result.intent,
             intent_group=intent_result.intent_group,
@@ -653,7 +659,7 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
             from agents.agent_orchestrator import guard_reply
             # Compose exclusively from deterministic policy text. Do not
             # trust an agent's guarded flag or an echoed refusal prefix.
-            decision = guard_reply(req.message, history, offline=request.app.state.offline)
+            decision = guard_reply(req.message, history, offline=request.app.state.offline, pending=pending)
             result.response = decision[0] if decision else restricted
             if result.escalated:
                 result.response += "\n已标记为人工升级处理。"
@@ -691,6 +697,9 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
                     raise HTTPException(409, "会话处理已超时，请重试")
                 if _runtime.get_run(run_id, lock=True)["status"] != RUN_ACTIVE:
                     raise HTTPException(409, "本次运行已取消")
+
+                if next_pending is not None and next_pending != saved:
+                    _runtime.set_ownership_pending(conv_id, req.user_id, next_pending)
 
                 # 4. 路由决策、工具调用、最终回复依次落库，形成可回放的运行事件流
                 _runtime.append_event(run_id, "route", {
@@ -942,6 +951,7 @@ def get_conversation_messages(
     conv_id: str, limit: int = 100,
     before_id: Annotated[Optional[int], Query(gt=0, le=2**63 - 1)] = None,
     request: HTTPRequest = None,
+    ticket_id: Annotated[Optional[str], Query(min_length=1, max_length=128)] = None,
 ):
     """会话全文记录（已脱敏），供人工坐席接手时阅读上下文。"""
     scope = services(request)
@@ -955,7 +965,8 @@ def get_conversation_messages(
         if who.role == "agent":
             if "history" not in who.permissions:
                 raise HTTPException(403, "无对话查看权限")
-            messages = _runtime.agent_transcript(conv_id, who.name, limit=limit, before_id=before_id)
+            messages = _runtime.agent_transcript(
+                conv_id, who.name, limit=limit, before_id=before_id, ticket_id=ticket_id)
             if messages is None:
                 raise HTTPException(403, "无权读取该会话")
             return {"conv_id": conv_id, "messages": messages}

@@ -84,7 +84,8 @@ def context(history):
 # Business anchors and requested facts are separate: either order can occur.
 _CARD = re.compile(r"信用卡|账单|卡上|卡片|刷卡|入账|预授权|应还|还款日")
 _MONTH = re.compile(r"本月|上月|本期|上期|这期|当期|这张卡")
-_BALANCE = re.compile(r"欠|还清|结清|还完|还款日|入账|买书|书店|应还|要还|得还|未还|到期|截止|几号|哪天|多少|总额")
+_LOCATION = re.compile(r"商家|店名|商户|哪家|哪儿|哪里|在哪|地点|什么店|哪间|什么地方")
+_BALANCE = re.compile(r"交易|消费|商户|欠|还清|结清|还完|还款日|入账|买书|书店|应还|要还|得还|未还|到期|截止|几号|哪天|多少|总额")
 _APPLICATION = re.compile(r"贷款|消费贷|借款|借.{0,4}钱")
 _LOAN_FACT = re.compile(
     r"受理|批了|通过了|申请|办理|材料|资料|证明|补件|补交|补充|提交|上传|证件|身份证|工资|用途|记录|复核|复审|"
@@ -123,6 +124,14 @@ def resolve(message, history=None):
         if prior == "installment" and state.term and not re.search(r"\d+期|几期|多少期|几次|多少次", text):
             return Turn(prior, text + "分" + state.term + "期", inherited=True)
         return Turn("installment", text, unsupported=blocked)
+    if _LOCATION.search(text) and not re.search("在哪看|在哪查|哪里看|哪里查|哪儿查", text) and (_MONTH.search(text) or prior == "bill" or _CARD.search(text)):
+        old = re.search("上月|上期|书店|买书", text)
+        current = re.search("本月|本期|这期|当期|预授权", text)
+        if not current and (old or state.month):
+            return Turn("bill", "上月" + text)
+        if current:
+            return Turn(clarify="演示账单未提供本月交易商户，请通过官方渠道核对交易明细。")
+        return Turn(clarify="请确认要核对本月还是上月的交易商户。")
     if ((_MONTH.search(text) and (_CARD.search(text) or _BALANCE.search(text))
          and not re.search(r"贷款|分期|车贷|房贷", text))
             or (re.search("信用卡|账单|卡上|还款日", text) and re.search("哪天|几号|还多少|欠多少|还款日|应还", text) and not re.search(r"贷款|车贷|房贷|分期", text))
