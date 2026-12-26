@@ -112,6 +112,11 @@ def test_cluster(tmp_path):
         details = "/handoffs/" + tid
         decide = details + "/resolve"
         transcript = "/conversations/same-id/messages"
+        parallel_login = login(b, "north-alex")
+        assert b.get(transcript, headers=parallel_login).status_code == 403
+        assert b.post("/chat", headers=parallel_login, json=turn).status_code == 403
+        assert b.post("/desk", headers=parallel_login, json=dict(
+            action="submit", confirmed=True, conversation="same-id")).status_code == 403
         assert b.get(transcript, headers=other).status_code == 403
         assert b.post("/chat", headers={**other, "X-Tenant": "north"},
                       json={**turn, "message": "南区咨询", "tenant": "north"}).is_success
@@ -162,6 +167,7 @@ def test_cluster(tmp_path):
         assert "138****0000" in persisted["revision_note"]
         assert c.post(query, headers=north).json()["results"]
         assert "北区测试" in c.get(transcript, headers=alice).text
+        assert c.get(transcript, headers=parallel_login).status_code == 403
         audit = c.get("/audit", headers=north)
         assert "forged" not in audit.text and "13800000000" not in audit.text
         actions = [i["action"] for i in audit.json()["items"]]

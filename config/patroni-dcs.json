@@ -11,6 +11,7 @@
     "use_pg_rewind": true,
     "parameters": {
       "synchronous_commit": "on",
+      "wal_keep_size": "512MB",
       "wal_log_hints": "on"
     }
   }

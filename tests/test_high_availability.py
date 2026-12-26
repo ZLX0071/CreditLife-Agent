@@ -254,6 +254,8 @@ def test_failover(cluster, tmp_path, monkeypatch):
     other = login(b, "south-admin")
     transcript = "/conversations/shared/messages"
     assert "北区历史" in b.get(transcript, headers=alice).text
+    another_login = login(b, "north-alex")
+    assert b.get(transcript, headers=another_login).status_code == 403
     assert b.get(transcript, headers=login(b, "south-alex")).status_code == 403
     assert a.post("/search?query=青鹤旧规", headers=admin).json()["results"]
     agents = [login(a, f"north-agent{i}") for i in (1, 2)]
@@ -271,6 +273,12 @@ def test_failover(cluster, tmp_path, monkeypatch):
 
     with ThreadPoolExecutor(2) as pool:
         assert sorted(pool.map(claim, zip([a, b], agents))) == [200, 409]
+    visibility = [b.get(transcript, headers=agent, params={"ticket_id": response.json()["ticket_id"]})
+                  for agent in agents]
+    assert sorted(r.status_code for r in visibility) == [200, 403]
+    assert "测试转人工" in next(r for r in visibility if r.is_success).text
+    for question in ["查妹妹本月应还"] + ["分期一般怎么算"] * 4:
+        assert a.post("/chat", headers=alice, json={"message": question, "conv_id": "challenge"}).is_success
     doc = {"documents": [{"title": "紫鹭专属", "content": "紫鹭专属规则"}]}
     assert a.post("/knowledge/add", headers=admin, json=doc).is_success
     query = "/search?query=紫鹭专属"
@@ -324,4 +332,63 @@ def test_failover(cluster, tmp_path, monkeypatch):
     assert c.get(ticket, headers=stale).status_code == 401
     assert c.post(query, headers=admin).json()["results"]
     assert "北区历史" in c.get(transcript, headers=alice).text
+    assert c.get(transcript, headers=another_login).status_code == 403
+    blocked = c.post("/chat", headers=alice, json={"conv_id": "challenge", "message": "上月交易呢"}).json()
+    assert "本人" in blocked["response"] and not blocked["sources"]
+    own = c.post("/chat", headers=alice, json={"conv_id": "challenge", "message": "我自己的上月交易呢"}).json()
+    assert "书店" in own["response"]
     assert c.post("/chat", headers=alice, json={"conv_id": "shared", "message": "你好"}).is_success
+
+
+def test_desk_migration_and_race(cluster, tmp_path):
+    source = tmp_path / "desk.db"
+    owner = "north:principal:customer:alex"
+    key = "prefs:" + owner
+    with closing(RuntimeStore(str(source))) as old:
+        assert old.save_desk(key, owner, 0, {"enabled": True})
+    with pytest.raises(ValueError, match="租户"):
+        migrate_sqlite(source, cluster[0], "south")
+    assert migrate_sqlite(source, cluster[0], "north")["counts"]["desk_records"] == 1
+    with ExitStack() as stack, ThreadPoolExecutor(2) as pool:
+        stores = [stack.enter_context(closing(PostgresStore(cluster[0], "north"))) for _ in range(2)]
+        assert stores[0].desk_records("prefs:", owner)[0]["enabled"]
+        assert sorted(pool.map(lambda s: s.save_desk(key, owner, 1, {"enabled": False}),
+                               stores)) == [False, True]
+
+
+def test_desk_survives_promotion(cluster, tmp_path, monkeypatch):
+    """A request for additional evidence must survive leader replacement and app restart."""
+    from fastapi.testclient import TestClient
+    from api.main import app
+    path = tmp_path / "test-accounts.json"
+    codes = registry(path)
+    monkeypatch.setenv("CREDITLIFE_IDENTITIES_FILE", str(path))
+    monkeypatch.setenv("CREDITLIFE_OFFLINE", "1")
+    monkeypatch.setenv("CREDITLIFE_POSTGRES_DSN", cluster[0])
+
+    def login(client, name):
+        token = client.post("/auth/login", headers={"X-API-Key": codes[name]}).json()["token"]
+        return {"Authorization": "Bearer " + token}
+
+    with TestClient(app) as c:
+        customer = login(c, "north-alex")
+        agent = login(c, "north-agent1")
+        ticket = c.post("/desk", headers=customer, json={"action": "submit", "confirmed": True}).json()["ticket"]
+        assert c.post(f"/handoffs/{ticket}/resolve", headers=agent,
+                      json=dict(decision="accept", version=0)).is_success
+        switch = cluster[1]()
+        assert c.post("/desk", headers=agent, json=dict(
+            action="request", ticket=ticket, version=1, revision=1,
+            summary="交易争议", text="请核对小票")).is_success
+    switch()
+    with TestClient(app) as c:
+        customer = login(c, "north-alex")
+        data = c.get("/desk", headers=customer).json()["cases"]
+        assert len(data) == 1 and data[0]["state"] == "waiting"
+        assert data[0]["messages"][-1]["text"] == "请核对小票"
+        assert c.post("/desk", headers=customer, json=dict(
+            action="supplement", ticket=ticket, version=2, text="只有一笔")).is_success
+        agent = login(c, "north-agent1")
+        case = c.get("/desk", headers=agent).json()["cases"][0]
+        assert case["version"] == 3 and case["state"] == "processing"
+        assert not c.get("/desk", headers=login(c, "south-admin")).json()["cases"]

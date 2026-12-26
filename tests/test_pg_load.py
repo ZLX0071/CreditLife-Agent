@@ -1,10 +1,12 @@
 """Repeatable loopback workload with isolated accounts and a temporary database."""
 import asyncio
 import os
+import socket
 import sys
 import time
 from collections import Counter
 from contextlib import AsyncExitStack, closing
+from pathlib import Path
 
 import httpx
 import psycopg
@@ -74,7 +76,7 @@ async def workload(url, token, ids, concurrency, size, dsn):
             stalled = asyncio.create_task(claim(clients[0], ids[0]))
             for _ in range(200):
                 if blocker.execute("SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' "
-                                   "AND query LIKE 'SELECT * FROM handoff_tickets%'").fetchone():
+                                   "AND query LIKE '%handoff_tickets%' AND pid<>pg_backend_pid()").fetchone():
                     break
                 blocker.execute("SELECT pg_stat_clear_snapshot()")
                 await asyncio.sleep(.01)
@@ -161,3 +163,56 @@ def test_parallel_chat_transactions(cluster, tmp_path):
             WHERE r.status='completed' AND m.role='user' AND a.action='chat.turn'
         """).fetchall()
         assert sorted(rows) == sorted((f"case-{i}", f"测试工单{i} 转人工") for i in range(32))
+
+
+def test_lost_commit_reply_is_not_replayed(cluster, tmp_path, monkeypatch):
+    """Drop only the server-to-client direction after a connection is established."""
+    from core.runtime import StorageUnavailable
+
+    direct, _, launch, _, _ = cluster
+    primary = int(direct.split("127.0.0.1:", 1)[1].split(",")[0])
+    number = port()
+    sink = tmp_path / "drop"
+    launch(sys.executable, Path(__file__).with_name("tcp_link.py"), str(number), str(primary), "0", sink)
+
+    def listening():
+        try:
+            with socket.create_connection(("127.0.0.1", number), timeout=1):
+                return True
+        except OSError:
+            return False
+
+    eventually(listening)
+    monkeypatch.setenv("CREDITLIFE_PG_IO_TIMEOUT", "1")
+    dsn = f"postgresql://qa@127.0.0.1:{number}/postgres"
+    with closing(PostgresStore(dsn, "north")) as store:
+        ticket = store.create_handoff(run_id="r", conv_id="c", user_id="u", kind="test", summary="隔离")
+        sink.write_text("reply")
+        start = time.monotonic()
+        try:
+            with pytest.raises(StorageUnavailable):
+                store.resolve_handoff(ticket, "claim", expected_version=0)
+            assert time.monotonic() - start < 3
+        finally:
+            sink.unlink()
+        eventually(lambda: store.get_handoff(ticket)["version"] == 1)
+        assert store.resolve_handoff(ticket, "claim", expected_version=0) is None
+        assert len(store.list_audit(action="handoff.claimed")) == 1
+
+
+def test_claim_lease_and_audit_atomicity(cluster):
+    with closing(PostgresStore(cluster[0], "north")) as store:
+        ticket = store.create_handoff(run_id="r", conv_id="c", user_id="u", kind="test", summary="隔离")
+        db = store._conn
+        db.execute("ALTER TABLE audit_logs ADD CONSTRAINT forced_failure CHECK (action <> 'handoff.claimed')")
+        with pytest.raises(psycopg.errors.CheckViolation):
+            store.resolve_handoff(ticket, "claim", resolver="alex", expected_version=0)
+        assert store.get_handoff(ticket)["version"] == 0
+        db.execute("ALTER TABLE audit_logs DROP CONSTRAINT forced_failure")
+        first = store.resolve_handoff(ticket, "claim", resolver="alex", expected_version=0)
+        assert first["assignee"] == "alex" and first["lease_until"].endswith("+00:00")
+        assert store.resolve_handoff(ticket, "claim", resolver="kim", expected_version=1) is None
+        db.execute("UPDATE handoff_tickets SET lease_until='2000-01-01T00:00:00.000+00:00'")
+        second = store.resolve_handoff(ticket, "claim", resolver="kim", expected_version=1)
+        assert second["assignee"] == "kim" and second["version"] == 2
+        assert len(store.list_audit(action="handoff.claimed")) == 2

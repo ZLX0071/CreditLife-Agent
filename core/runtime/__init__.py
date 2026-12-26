@@ -4,6 +4,7 @@
 禁止绕过本包深导入内部模块。
 """
 
+from core.runtime.access import AccountAccess, check_target_fields
 from core.runtime.auth import (
     API_KEY_HEADER, authenticate, bindings, identity_file, load_accounts, login, logout,
     require_agent, require_api_key,
@@ -24,6 +25,7 @@ from core.runtime.store import (
 )
 
 __all__ = [
+    "AccountAccess", "check_target_fields",
     "authenticate", "bindings", "Sessions", "sentinel_client", "identity_file", "load_accounts", "login", "logout", "require_agent",
     "migrate_sqlite", "RuntimeStore", "PostgresStore", "StorageUnavailable",
     "mask_pii",

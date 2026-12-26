@@ -14,7 +14,7 @@ from .postgres import PostgresStore
 TABLES = {
     "conversations": "conv_id", "messages": "id", "runs": "rowid",
     "run_events": "id", "handoff_tickets": "rowid", "audit_logs": "id",
-    "local_docs": "title", "revoked_sessions": "token_hash",
+    "desk_records": "record_key", "local_docs": "title", "revoked_sessions": "token_hash",
 }
 
 
@@ -36,7 +36,7 @@ def migrate_sqlite(path, dsn, tenant):
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src:
         src.execute("BEGIN")
         tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        required = (set(TABLES) - {"local_docs", "revoked_sessions"}) | {"turn_locks"}
+        required = (set(TABLES) - {"local_docs", "revoked_sessions", "desk_records"}) | {"turn_locks"}
         if required - tables:
             raise ValueError("源库缺少运行时表")
         now = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
@@ -56,6 +56,11 @@ def migrate_sqlite(path, dsn, tenant):
                     raise ValueError("源数据的租户身份与目标不匹配")
                 if subject.startswith("principal:") and tenant != "default":
                     raise ValueError("旧版身份仅允许迁入 default")
+        if "desk_records" in tables:
+            prefix = "" if tenant == "default" else tenant + ":"
+            for (owner,) in src.execute("SELECT DISTINCT owner FROM desk_records"):
+                if not owner.startswith(prefix + "principal:"):
+                    raise ValueError("业务记录与目标租户不匹配")
         with closing(PostgresStore(dsn, tenant)) as store, store._tx() as db:
             pg = db.connection
             pg.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (store.schema,))
@@ -89,7 +94,7 @@ def migrate_sqlite(path, dsn, tenant):
                 if prior:
                     continue
                 order = sql.Identifier(key)
-                if key in ("title", "conv_id"):
+                if key in ("title", "conv_id", "record_key"):
                     order = sql.SQL('{} COLLATE "C"').format(order)
                 with pg.cursor(name="verify_" + table) as check:
                     check.execute(sql.SQL("SELECT {} FROM {} ORDER BY {}").format(names, target, order))

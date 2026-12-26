@@ -178,3 +178,38 @@ def test_limited_agent_permissions_and_audit_filter(users, monkeypatch):
     assert len(rows) == 7 and all(row["actor"] == "sam" for row in rows)
     assert "拒绝时不能写入此内容" not in str(rows) and token not in str(rows)
     assert client.get("/handoffs", headers=agent).json()["items"][0]["version"] == 0
+
+
+def test_registry_cache_observes_corruption_and_same_size_edits(users, tmp_path):
+    import os
+
+    client, headers = users
+    path = tmp_path / "test.json"
+    original = path.read_text()
+    stamp = path.stat()
+    assert client.get("/handoffs", headers=headers["sam"]).is_success
+    path.write_text("[]")
+    assert client.get("/handoffs", headers=headers["sam"]).status_code == 503
+    path.write_text(original.replace('"sam"', '"tom"'))
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert path.stat().st_size == stamp.st_size
+    assert client.get("/handoffs", headers=headers["sam"]).status_code == 401
+    assert client.get("/handoffs", headers=headers["kim"]).is_success
+
+
+def test_full_claim_queue_refuses_before_mutation(users):
+    from api.main import ClaimPacer
+
+    client, headers = users
+    ticket = client.post("/chat", headers=headers["alice"], json={"message": "转人工"}).json()["ticket_id"]
+    path = f"/handoffs/{ticket}"
+    scope = app.state.tenants["default"]
+    scope.claim_pacer = ClaimPacer(1)
+    scope.claim_pacer.next_slot = float("inf")
+    response = client.post(path + "/resolve", headers=headers["sam"],
+                           json={"decision": "claim", "version": 0})
+    assert response.status_code == 503 and response.headers["Retry-After"] == "1"
+    assert client.get(path, headers=headers["sam"]).json()["version"] == 0
+    assert not scope.runtime.list_audit(action="handoff.claimed")
+    assert client.post(path + "/resolve", headers=headers["sam"],
+                       json={"decision": "revise", "note": "核对", "version": 0}).is_success

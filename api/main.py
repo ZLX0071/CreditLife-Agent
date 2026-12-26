@@ -29,11 +29,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from pydantic import BaseModel, Field
 
+from api import desk
 from core.config import DEFAULT_MODEL
 from core.intent_recognizer import is_crisis as detect_crisis
+from core.query_subject import DENY, CONFIRM, subject_reply, subject, pending_after, recent_challenge
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from core.runtime import (
+    AccountAccess, check_target_fields,
     RUN_ACTIVE, HANDOFF_PENDING, RuntimeStore, PostgresStore, StorageUnavailable, authenticate, require_agent,
     require_api_key, load_accounts, login, logout, bindings, Sessions, mask_pii,
 )
@@ -121,6 +124,26 @@ async def lifespan(app: FastAPI):
         finally:
             state.tenants.clear()
             state.local = state.offline = False
+
+
+class ClaimPacer:
+    """Per-tenant reservations made on the ASGI event loop before borrowing a worker."""
+
+    def __init__(self, rate):
+        if not 0 <= rate <= 100000:
+            raise ValueError("CREDITLIFE_CLAIM_RPS must be 0..100000")
+        self.interval = 1 / rate if rate else 0
+        self.next_slot = 0.0
+
+    def reserve(self, now):
+        # No await between reading and updating the reservation. A pause in
+        # traffic doesn't accumulate a burst allowance.
+        wait = max(0.0, self.next_slot - now)
+        if wait > .5:
+            raise HTTPException(503, "领取队列繁忙，本次未提交，请刷新工单",
+                                headers={"Retry-After": "1"})
+        self.next_slot = now + wait + self.interval
+        return wait
 
 
 def storage_endpoint(handler):
@@ -306,7 +329,9 @@ async def tenant_services(app, tenant, stack):
         baseline_path=None if local else str(baseline),
     )
 
-    yield SimpleNamespace(runtime=_runtime, memory=_memory, orchestrator=_orchestrator,
+    claim_pacer = ClaimPacer(int(os.getenv("CREDITLIFE_CLAIM_RPS", "0")))
+    yield SimpleNamespace(runtime=_runtime, memory=_memory, orchestrator=_orchestrator, kb=kb,
+                          claim_pacer=claim_pacer,
                           monitor=_monitor, evaluator=_evaluator, tool_manager=_tool_manager,
                           skill_manager=_skill_manager)
 
@@ -323,6 +348,7 @@ app.state.offline = app.state.local = False
 
 app.state.sessions = None
 app.state.tenants = {}
+app.include_router(desk.router)
 app.post("/auth/login", tags=["Identity"])(login)
 app.post("/auth/logout", tags=["Identity"])(logout)
 
@@ -394,13 +420,15 @@ async def storage_unavailable(request, exc):
 
 
 # ── 请求/响应模型 ─────────────────────────────────────────────────────────────
-class ChatRequest(BaseModel):
+class ChatRequest(BaseModel, extra="allow"):
     message:     str = Field(max_length=4000, pattern=r"\S")
     user_id:     str = Field(default="anonymous", pattern=r"\S")
-    conv_id:     Optional[str] = None
+    conv_id:     Optional[str] = Field(default=None, min_length=1, max_length=128, pattern=r"^[^\s/\x00]+$")
 
 
 class ChatResponse(BaseModel):
+    sources: List[Dict[str, Any]] = Field(default_factory=list)
+    service_topic: str = ""
     conv_id:     str
     run_id:      str = ""
     request_id:  str = ""
@@ -516,8 +544,20 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
     conv_id = req.conv_id or str(uuid.uuid4())
     run_id = str(uuid.uuid4())
 
-    if not await run_in_threadpool(_runtime.claim_conversation, conv_id, req.user_id):
-        raise HTTPException(403, "会话归属不匹配，请新建会话")
+    access = None
+    if who and who.role == "customer":
+        access = AccountAccess.require(request, body=req, conversation=conv_id)
+    elif who:
+        check_target_fields(request, req)
+
+    def open_conversation():
+        with _runtime.atomic():
+            if not _runtime.claim_conversation(conv_id, req.user_id):
+                raise HTTPException(403, "会话归属不匹配，请新建会话")
+            if access:
+                access.verify(request)
+
+    await run_in_threadpool(open_conversation)
     # The memory backend also queries by user alone (profile and fallback).
     # Keep these lookups inside this chat, even for two chats from the same login.
     memory_scope = f"chat:{len(req.user_id)}:{req.user_id}:{conv_id}"
@@ -553,6 +593,14 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
             for m in mem_ctx.recent_messages[-5:]
         ] if mem_ctx.recent_messages else None
 
+        restricted = ""
+        pending = None
+        next_pending = None
+        if who and not detect_crisis(req.message):
+            saved = await run_in_threadpool(_runtime.ownership_pending, conv_id, req.user_id)
+            pending = saved or recent_challenge(history)
+            next_pending = pending_after(subject(req.message), pending)
+            restricted = subject_reply(req.message, history, offline=request.app.state.offline, pending=pending)
         intent_result = await _orchestrator.recognize_intent(req.message, history=history)
 
         # 修订意见回流：会话内有带修订意见的 pending 工单时，本轮运行自动
@@ -594,6 +642,7 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
             conv_id=conv_id,
             context=full_context,
             history=history,
+            ownership_pending=pending,
             entities=intent_result.entities,
             intent=intent_result.intent,
             intent_group=intent_result.intent_group,
@@ -604,13 +653,53 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
         # 3. 执行
         result = await _orchestrator.run(orch_req)
 
+        # Enforce the response boundary even if a future agent or RAG path
+        # returns data in conflict with the pre-routing decision.
+        if restricted:
+            from agents.agent_orchestrator import guard_reply
+            # Compose exclusively from deterministic policy text. Do not
+            # trust an agent's guarded flag or an echoed refusal prefix.
+            decision = guard_reply(req.message, history, offline=request.app.state.offline, pending=pending)
+            result.response = decision[0] if decision else restricted
+            if result.escalated:
+                result.response += "\n已标记为人工升级处理。"
+            result.tools_used = []
+            result.tool_traces = []
+            if result.service_topic not in ("fraud", "overdue") or not result.escalated:
+                result.service_topic = ""
+            result.guarded = True
+        if who and not access and result.service_topic == "bill":
+            raise HTTPException(403, "个人账单需要客户身份")
+        if (request is not None and request.app.state.offline and who.role == "customer"
+                and not result.escalated and not getattr(result, "guarded", False)
+                and desk.duplicate(req.message)):
+            doc = await run_in_threadpool(desk.current, _runtime)
+            result.response = (desk.FACT + "。" + doc["text"] if doc else "当前缺少有效依据，请转人工核实。")
+
+            result.service_topic = ""
+            result.tools_used = ["desk_policy"]
+            result.tool_traces = [dict(tool_name="desk_policy", success=True, result_success=bool(doc),
+                                       source=doc["title"] if doc else "", evidence=doc)]
+            result.routing_reason = "模拟交易核查 · 租户规则"
+        sources = []
+        if request is not None and request.app.state.offline:
+            sources = [t["evidence"] for t in result.tool_traces
+                       if t.get("result_success") and t.get("evidence")]
+        topic = getattr(result, "service_topic", "")
+        alert = who and who.role == "customer" and topic in ("fraud", "overdue")
+
         def commit_turn():
             nonlocal ticket_id
+            if access:
+                access.verify(request, refresh=True)
             with _runtime.atomic():
                 if not _runtime.heartbeat_turn_lock(conv_id, lock_token):
                     raise HTTPException(409, "会话处理已超时，请重试")
                 if _runtime.get_run(run_id, lock=True)["status"] != RUN_ACTIVE:
                     raise HTTPException(409, "本次运行已取消")
+
+                if next_pending is not None and next_pending != saved:
+                    _runtime.set_ownership_pending(conv_id, req.user_id, next_pending)
 
                 # 4. 路由决策、工具调用、最终回复依次落库，形成可回放的运行事件流
                 _runtime.append_event(run_id, "route", {
@@ -635,8 +724,8 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
                         run_id=run_id,
                         conv_id=conv_id,
                         user_id=req.user_id,
-                        kind="crisis" if is_crisis else "handoff",
-                        summary=_handoff_summary(
+                        kind="crisis" if is_crisis else "service" if alert else "handoff",
+                        summary=desk.GUIDES[topic]["label"] + " · 对话升级" if alert else _handoff_summary(
                             _runtime.list_runs(conv_id, limit=8), is_crisis,
                             bool(intent_result.intent and intent_result.intent.value == "human_handoff"),
                         ),
@@ -648,8 +737,10 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
                             "tools_used": result.tools_used,
                             "request_id": result.request_id,
                         },
-                        priority=priority,
+                        priority=1 if topic == "fraud" else priority,
                     )
+                    if alert:
+                        desk.register_alert(_runtime, who, ticket_id, conv_id, run_id, topic, req.message)
                     _runtime.append_event(run_id, "handoff.created", {"ticket_id": ticket_id})
 
                 # 6. 条件终态更新：重复回调不会重复终结
@@ -668,6 +759,9 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
                         "agent_type": result.agent_type.value,
                         "escalated": result.escalated,
                         "tools_used": result.tools_used,
+                        "account_scope": ("denied" if restricted == DENY else "clarify" if restricted == CONFIRM
+                                          else "public" if restricted else "self" if access else "operator"),
+                        "guarded": bool(getattr(result, "guarded", False)),
                         "latency_ms": round(result.latency_ms, 1),
                         "ticket_id": ticket_id,
                     },
@@ -694,6 +788,7 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
                 logger.warning("工作记忆暂不可用，已保留提交的会话记录")
 
         return ChatResponse(
+            sources=sources, service_topic=topic,
             conv_id=conv_id,
             run_id=run_id,
             request_id=result.request_id,
@@ -711,14 +806,15 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
             ticket_id=ticket_id,
             revision_applied=None if who and who.role == "customer" else revision_applied,
             latency_ms=round(result.latency_ms, 1),
-            knowledge_used="search_knowledge_base" in result.tools_used,
+            knowledge_used=bool(sources) or "search_knowledge_base" in result.tools_used,
             entities=intent_result.entities,
             intent_confidence=round(intent_result.confidence, 4),
             intent_source_scores=intent_result.source_scores,
         )
     except HTTPException as exc:
-        if exc.status_code == 409:
-            await run_in_threadpool(_runtime.cancel_run, run_id, reason="turn_conflict", actor="system")
+        if exc.status_code in (401, 403, 409, 503):
+            reason = "turn_conflict" if exc.status_code == 409 else "access_unavailable"
+            await run_in_threadpool(_runtime.cancel_run, run_id, reason=reason, actor="system")
         raise
     except StorageUnavailable:
         raise
@@ -855,6 +951,7 @@ def get_conversation_messages(
     conv_id: str, limit: int = 100,
     before_id: Annotated[Optional[int], Query(gt=0, le=2**63 - 1)] = None,
     request: HTTPRequest = None,
+    ticket_id: Annotated[Optional[str], Query(min_length=1, max_length=128)] = None,
 ):
     """会话全文记录（已脱敏），供人工坐席接手时阅读上下文。"""
     scope = services(request)
@@ -863,8 +960,16 @@ def get_conversation_messages(
         raise HTTPException(503, "服务未就绪")
     if request is not None:
         who = authenticate(request)
-        if "history" not in who.permissions and who.role == "agent":
-            raise HTTPException(403, "无对话查看权限")
+        if who.role == "customer":
+            AccountAccess.require(request, conversation=conv_id).verify(request)
+        if who.role == "agent":
+            if "history" not in who.permissions:
+                raise HTTPException(403, "无对话查看权限")
+            messages = _runtime.agent_transcript(
+                conv_id, who.name, limit=limit, before_id=before_id, ticket_id=ticket_id)
+            if messages is None:
+                raise HTTPException(403, "无权读取该会话")
+            return {"conv_id": conv_id, "messages": messages}
         if not _runtime.can_read_chat(conv_id, who.subject, who.role):
             raise HTTPException(403, "无权读取该会话")
     return {"conv_id": conv_id, "messages": _runtime.list_messages(conv_id, limit=limit, before_id=before_id)}
@@ -881,7 +986,12 @@ class HandoffResolveInput(BaseModel):
 def visible_ticket(ticket, request):
     if request is None or require_agent(request).role == "admin":
         return ticket
-    return {k: v for k, v in ticket.items() if k not in {"draft", "user_id", "run_id"}}
+    hidden = {"draft", "user_id", "run_id"}
+    who = require_agent(request)
+    if ("history" not in who.permissions or ticket.get("assignee") not in (None, who.name)
+            or (ticket["status"] != HANDOFF_PENDING and ticket.get("resolver") != who.name)):
+        hidden.update({"conv_id", "summary", "revision_note", "revised_by"})
+    return {k: v for k, v in ticket.items() if k not in hidden}
 
 
 @app.get("/handoffs", tags=["Handoff"], dependencies=_STAFF)
@@ -897,7 +1007,11 @@ def list_handoffs(
     _runtime = scope.runtime
     if _runtime is None:
         raise HTTPException(503, "服务未就绪")
-    items = _runtime.list_handoffs(status=status, limit=limit, q=q, offset=offset)
+    if request is not None and q.strip() and "history" not in require_agent(request).permissions:
+        raise HTTPException(403, "无工单内容检索权限")
+    staff = require_agent(request) if request is not None else None
+    items = _runtime.list_handoffs(status=status, limit=limit, q=q, offset=offset,
+                                   searching_agent=staff.name if staff and staff.role == "agent" else None)
     return {"items": [visible_ticket(t, request) for t in items]}
 
 
@@ -915,8 +1029,7 @@ def get_handoff(ticket_id: str, request: HTTPRequest = None):
 
 
 @app.post("/handoffs/{ticket_id}/resolve", tags=["Handoff"], dependencies=_STAFF)
-@storage_endpoint
-def resolve_handoff(ticket_id: str, body: HandoffResolveInput, request: HTTPRequest = None):
+async def resolve_handoff(ticket_id: str, body: HandoffResolveInput, request: HTTPRequest = None):
     """人工裁决升级工单（人工确认门）。
 
     裁决串行在 pending 状态上：并发或重复提交只有一个生效，其余返回 409，
@@ -934,6 +1047,18 @@ def resolve_handoff(ticket_id: str, body: HandoffResolveInput, request: HTTPRequ
         raise HTTPException(403, "没有此工单操作权限")
     if request is not None and body.version is None:
         raise HTTPException(428, "请先读取最新工单版本")
+    pacer = getattr(scope, "claim_pacer", None)
+    if body.decision == "claim" and pacer and pacer.interval:
+        delay = pacer.reserve(asyncio.get_running_loop().time())
+        if delay:
+            await asyncio.sleep(delay)
+    return await run_in_threadpool(_resolve_ticket, _runtime, ticket_id, body, request)
+
+
+def _resolve_ticket(_runtime, ticket_id, body, request):
+    if request is not None and body.decision == "accept" and "history" not in require_agent(request).permissions:
+        if (_runtime.get_handoff(ticket_id) or {}).get("kind") in ("dispute", "service"):
+            raise HTTPException(403, "接管交易核查需有查看历史权限")
     resolved = _runtime.resolve_handoff(
         ticket_id,
         body.decision,
@@ -1146,7 +1271,8 @@ async def run_eval(body: Optional[EvalRunInput] = None, request: HTTPRequest = N
 
     if app.state.local and body and body.save_baseline:
         raise HTTPException(400, "模拟评测不能覆盖正式基线")
-    if app.state.offline and (body is None or (body.intent_cases is None and body.dialog_cases is None)):
+    builtin = app.state.offline and (body is None or (body.intent_cases is None and body.dialog_cases is None))
+    if builtin:
         dataset = pathlib.Path(_ROOT) / "data/eval/creditlife_eval_cases.json"
         body = EvalRunInput.model_validate_json(dataset.read_text(encoding="utf-8"))
     if body and body.intent_cases is not None:
@@ -1174,7 +1300,14 @@ async def run_eval(body: Optional[EvalRunInput] = None, request: HTTPRequest = N
         dialog_cases=dialog_cases,
         save_baseline=bool(body.save_baseline) if body else False,
     )
+    extra = {}
+    if builtin:
+        from evaluation.service_accuracy import evaluate_services
+        from evaluation.conversations import replay
+        extra["conversations"] = await replay(scope.orchestrator)
+        extra["business"] = await evaluate_services(scope.orchestrator, scope.kb)
     return {
+        **extra,
         "pass_rate":       report.pass_rate,
         "total":           report.total,
         "passed":          report.passed,
