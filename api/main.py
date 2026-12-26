@@ -5,6 +5,7 @@ CreditLife 智能客服系统 — FastAPI 入口
 所有核心组件在 lifespan 中初始化，通过环境变量配置。
 """
 import asyncio
+from functools import wraps
 import logging
 import os
 import pathlib
@@ -21,6 +22,7 @@ if _ROOT not in sys.path:
 
 import uvicorn
 from redis import RedisError
+from starlette.concurrency import run_in_threadpool
 from dotenv import load_dotenv
 from fastapi import Request as HTTPRequest, Query, Depends, FastAPI, HTTPException, Response, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
@@ -119,6 +121,14 @@ async def lifespan(app: FastAPI):
         finally:
             state.tenants.clear()
             state.local = state.offline = False
+
+
+def storage_endpoint(handler):
+    """Keep synchronous repository work off the event loop, including row lock waits."""
+    @wraps(handler)
+    async def endpoint(*args, **kwargs):
+        return await run_in_threadpool(handler, *args, **kwargs)
+    return endpoint
 
 
 def services(request):
@@ -364,12 +374,13 @@ async def restrict_browser_writes(request, call_next):
             resource = request.path_params
             store = app.state.tenants[who.tenant].runtime
             try:
-                store.audit(action=action, actor=who.name, user_id=who.subject,
-                            resource_type="handoff_ticket" if "ticket_id" in resource else "http",
-                            resource_id=mask_pii(resource.get("ticket_id", "")),
-                            conv_id=mask_pii(resource.get("conv_id", "")),
-                            details={"role": who.role, "route": route, "method": request.method, "status": code,
-                                     "decision": getattr(request.state, "decision", None)})
+                await run_in_threadpool(
+                    store.audit, action=action, actor=who.name, user_id=who.subject,
+                    resource_type="handoff_ticket" if "ticket_id" in resource else "http",
+                    resource_id=mask_pii(resource.get("ticket_id", "")),
+                    conv_id=mask_pii(resource.get("conv_id", "")),
+                    details={"role": who.role, "route": route, "method": request.method, "status": code,
+                             "decision": getattr(request.state, "decision", None)})
             except StorageUnavailable as exc:
                 return await storage_unavailable(request, exc)
     response.headers["Cache-Control"] = "no-store"
@@ -505,15 +516,15 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
     conv_id = req.conv_id or str(uuid.uuid4())
     run_id = str(uuid.uuid4())
 
-    if not _runtime.claim_conversation(conv_id, req.user_id):
+    if not await run_in_threadpool(_runtime.claim_conversation, conv_id, req.user_id):
         raise HTTPException(403, "会话归属不匹配，请新建会话")
     # The memory backend also queries by user alone (profile and fallback).
     # Keep these lookups inside this chat, even for two chats from the same login.
     memory_scope = f"chat:{len(req.user_id)}:{req.user_id}:{conv_id}"
     # 0. 会话级执行锁：token + TTL。拿不到说明另一条消息正在该会话内运行。
-    lock_token = _runtime.acquire_turn_lock(conv_id, run_id)
+    lock_token = await run_in_threadpool(_runtime.acquire_turn_lock, conv_id, run_id)
     if lock_token is None:
-        active = _runtime.active_lock(conv_id)
+        active = await run_in_threadpool(_runtime.active_lock, conv_id)
         TURN_LOCK_CONFLICTS.inc()
         raise HTTPException(
             409,
@@ -529,7 +540,7 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
         # 1. 读取记忆上下文
         if app.state.local:
             from memory.conversation_memory import MemoryContext, Message
-            rows = _runtime.list_messages(conv_id, limit=5)
+            rows = await run_in_threadpool(_runtime.list_messages, conv_id, limit=5)
             mem_ctx = MemoryContext([Message(MsgRole(m["role"]), m["content"]) for m in rows], [], {}, "")
         else:
             try:
@@ -546,7 +557,7 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
 
         # 修订意见回流：会话内有带修订意见的 pending 工单时，本轮运行自动
         # 携带最新一轮坐席要求——"AI 建议 → 人工 revise → AI 带要求重跑"闭环。
-        revision = _runtime.latest_pending_revision(conv_id)
+        revision = await run_in_threadpool(_runtime.latest_pending_revision, conv_id)
         full_context = mem_ctx.to_prompt_text()
         revision_applied: Optional[Dict[str, Any]] = None
         if revision:
@@ -561,18 +572,21 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
                 f"{revision['revision_note']}\n本轮回复必须先满足上述修订要求。"
             )
 
-        with _runtime.atomic():
-            if not _runtime.heartbeat_turn_lock(conv_id, lock_token):
-                raise HTTPException(409, "会话处理已超时，请重试")
-            # 2. 运行建档：用户消息与运行事件先落库，模型执行只负责产生新事件
-            _runtime.create_run(
-                run_id, conv_id, req.user_id,
-                intent=intent_result.intent.value if intent_result.intent else "other",
-            )
-            _runtime.append_message(conv_id, run_id, MsgRole.USER.value, req.message)
-            _runtime.append_event(run_id, "message.user", {"content": req.message})
-            if revision_applied:
-                _runtime.append_event(run_id, "handoff.revision_applied", dict(revision_applied))
+        def begin_turn():
+            with _runtime.atomic():
+                if not _runtime.heartbeat_turn_lock(conv_id, lock_token):
+                    raise HTTPException(409, "会话处理已超时，请重试")
+                # 2. 运行建档：用户消息与运行事件先落库，模型执行只负责产生新事件
+                _runtime.create_run(
+                    run_id, conv_id, req.user_id,
+                    intent=intent_result.intent.value if intent_result.intent else "other",
+                )
+                _runtime.append_message(conv_id, run_id, MsgRole.USER.value, req.message)
+                _runtime.append_event(run_id, "message.user", {"content": req.message})
+                if revision_applied:
+                    _runtime.append_event(run_id, "handoff.revision_applied", dict(revision_applied))
+
+        await run_in_threadpool(begin_turn)
 
         orch_req = OrcReq(
             message=req.message,
@@ -590,72 +604,76 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
         # 3. 执行
         result = await _orchestrator.run(orch_req)
 
-        with _runtime.atomic():
-            if not _runtime.heartbeat_turn_lock(conv_id, lock_token):
-                raise HTTPException(409, "会话处理已超时，请重试")
-            if _runtime.get_run(run_id, lock=True)["status"] != RUN_ACTIVE:
-                raise HTTPException(409, "本次运行已取消")
+        def commit_turn():
+            nonlocal ticket_id
+            with _runtime.atomic():
+                if not _runtime.heartbeat_turn_lock(conv_id, lock_token):
+                    raise HTTPException(409, "会话处理已超时，请重试")
+                if _runtime.get_run(run_id, lock=True)["status"] != RUN_ACTIVE:
+                    raise HTTPException(409, "本次运行已取消")
 
-            # 4. 路由决策、工具调用、最终回复依次落库，形成可回放的运行事件流
-            _runtime.append_event(run_id, "route", {
-                "primary_agent": result.primary_agent.value if result.primary_agent else result.agent_type.value,
-                "supporting_agents": [a.value for a in result.supporting_agents],
-                "routing_reason": result.routing_reason,
-                "routing_confidence": result.routing_confidence,
-                "intent": intent_result.intent.value if intent_result.intent else "other",
-                "intent_group": intent_result.intent_group,
-            })
-            for trace in result.tool_traces:
-                _runtime.append_event(run_id, "tool", trace)
-            _runtime.append_message(conv_id, run_id, MsgRole.ASSISTANT.value, result.response)
-            _runtime.append_event(run_id, "message.assistant", {"content": result.response})
-
-            # 5. 升级 → 生成待人工确认的处置工单（AI 建议默认不自动执行）
-            if result.escalated:
-                is_crisis = detect_crisis(req.message)
-                urgency_is_critical = intent_result.urgency is not None and intent_result.urgency.name == "CRITICAL"
-                priority = 1 if (is_crisis or urgency_is_critical) else 2
-                ticket_id = _runtime.create_handoff(
-                    run_id=run_id,
-                    conv_id=conv_id,
-                    user_id=req.user_id,
-                    kind="crisis" if is_crisis else "handoff",
-                    summary=_handoff_summary(
-                        _runtime.list_runs(conv_id, limit=8), is_crisis,
-                        bool(intent_result.intent and intent_result.intent.value == "human_handoff"),
-                    ),
-                    draft={
-                        "intent": intent_result.intent.value if intent_result.intent else "other",
-                        "intent_group": intent_result.intent_group,
-                        "urgency": intent_result.urgency.name if intent_result.urgency else None,
-                        "entities": intent_result.entities,
-                        "tools_used": result.tools_used,
-                        "request_id": result.request_id,
-                    },
-                    priority=priority,
-                )
-                _runtime.append_event(run_id, "handoff.created", {"ticket_id": ticket_id})
-
-            # 6. 条件终态更新：重复回调不会重复终结
-            _runtime.finish_run(run_id, "completed", escalated=result.escalated, agent_type=result.agent_type.value)
-
-            # 7. 审计与业务同库留痕
-            _runtime.audit(
-                action="chat.turn",
-                user_id=req.user_id,
-                conv_id=conv_id,
-                run_id=run_id,
-                resource_type="run",
-                resource_id=run_id,
-                details={
+                # 4. 路由决策、工具调用、最终回复依次落库，形成可回放的运行事件流
+                _runtime.append_event(run_id, "route", {
+                    "primary_agent": result.primary_agent.value if result.primary_agent else result.agent_type.value,
+                    "supporting_agents": [a.value for a in result.supporting_agents],
+                    "routing_reason": result.routing_reason,
+                    "routing_confidence": result.routing_confidence,
                     "intent": intent_result.intent.value if intent_result.intent else "other",
-                    "agent_type": result.agent_type.value,
-                    "escalated": result.escalated,
-                    "tools_used": result.tools_used,
-                    "latency_ms": round(result.latency_ms, 1),
-                    "ticket_id": ticket_id,
-                },
-            )
+                    "intent_group": intent_result.intent_group,
+                })
+                for trace in result.tool_traces:
+                    _runtime.append_event(run_id, "tool", trace)
+                _runtime.append_message(conv_id, run_id, MsgRole.ASSISTANT.value, result.response)
+                _runtime.append_event(run_id, "message.assistant", {"content": result.response})
+
+                # 5. 升级 → 生成待人工确认的处置工单（AI 建议默认不自动执行）
+                if result.escalated:
+                    is_crisis = detect_crisis(req.message)
+                    urgency_is_critical = intent_result.urgency is not None and intent_result.urgency.name == "CRITICAL"
+                    priority = 1 if (is_crisis or urgency_is_critical) else 2
+                    ticket_id = _runtime.create_handoff(
+                        run_id=run_id,
+                        conv_id=conv_id,
+                        user_id=req.user_id,
+                        kind="crisis" if is_crisis else "handoff",
+                        summary=_handoff_summary(
+                            _runtime.list_runs(conv_id, limit=8), is_crisis,
+                            bool(intent_result.intent and intent_result.intent.value == "human_handoff"),
+                        ),
+                        draft={
+                            "intent": intent_result.intent.value if intent_result.intent else "other",
+                            "intent_group": intent_result.intent_group,
+                            "urgency": intent_result.urgency.name if intent_result.urgency else None,
+                            "entities": intent_result.entities,
+                            "tools_used": result.tools_used,
+                            "request_id": result.request_id,
+                        },
+                        priority=priority,
+                    )
+                    _runtime.append_event(run_id, "handoff.created", {"ticket_id": ticket_id})
+
+                # 6. 条件终态更新：重复回调不会重复终结
+                _runtime.finish_run(run_id, "completed", escalated=result.escalated, agent_type=result.agent_type.value)
+
+                # 7. 审计与业务同库留痕
+                _runtime.audit(
+                    action="chat.turn",
+                    user_id=req.user_id,
+                    conv_id=conv_id,
+                    run_id=run_id,
+                    resource_type="run",
+                    resource_id=run_id,
+                    details={
+                        "intent": intent_result.intent.value if intent_result.intent else "other",
+                        "agent_type": result.agent_type.value,
+                        "escalated": result.escalated,
+                        "tools_used": result.tools_used,
+                        "latency_ms": round(result.latency_ms, 1),
+                        "ticket_id": ticket_id,
+                    },
+                )
+
+        await run_in_threadpool(commit_turn)
 
         # 7. 业务指标：轮次、时延（详见 /metrics）
         CHAT_TURNS.labels(
@@ -700,26 +718,33 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
         )
     except HTTPException as exc:
         if exc.status_code == 409:
-            _runtime.cancel_run(run_id, reason="turn_conflict", actor="system")
+            await run_in_threadpool(_runtime.cancel_run, run_id, reason="turn_conflict", actor="system")
         raise
     except StorageUnavailable:
         raise
     except Exception as ex:
         logger.exception("会话 %s 运行 %s 执行失败", conv_id, run_id)
-        _runtime.append_event(run_id, "run.failed", {"error": str(ex)})
-        _runtime.finish_run(run_id, "failed")
-        _runtime.audit(
-            action="chat.failed",
-            user_id=req.user_id,
-            conv_id=conv_id,
-            run_id=run_id,
-            resource_type="run",
-            resource_id=run_id,
-            details={"error": str(ex)},
-        )
+        error_message = str(ex)
+
+        def fail_turn():
+            with _runtime.atomic():
+                _runtime.append_event(run_id, "run.failed", {"error": error_message})
+                _runtime.finish_run(run_id, "failed")
+                _runtime.audit(
+                    action="chat.failed",
+                    user_id=req.user_id,
+                    conv_id=conv_id,
+                    run_id=run_id,
+                    resource_type="run",
+                    resource_id=run_id,
+                    details={"error": error_message},
+                )
+
+        await run_in_threadpool(fail_turn)
+
         raise HTTPException(500, "处理请求时出现问题，请稍后重试")
     finally:
-        _runtime.release_turn_lock(conv_id, lock_token)
+        await run_in_threadpool(_runtime.release_turn_lock, conv_id, lock_token)
 
 
 @app.get("/monitor", dependencies=_PROTECTED)
@@ -760,7 +785,8 @@ async def list_recent_tool_traces(limit: int = 20, request: HTTPRequest = None):
 # ── 运行时查询：回放 / 工单 / 审计 ────────────────────────────────────────────
 
 @app.get("/runs/{run_id}", tags=["Runtime"], dependencies=_PROTECTED)
-async def get_run(run_id: str, request: HTTPRequest = None):
+@storage_endpoint
+def get_run(run_id: str, request: HTTPRequest = None):
     """查询单次运行的档案：状态、意图、事件数。"""
     scope = services(request)
     _runtime = scope.runtime
@@ -774,7 +800,8 @@ async def get_run(run_id: str, request: HTTPRequest = None):
 
 
 @app.get("/runs/{run_id}/events", tags=["Runtime"], dependencies=_PROTECTED)
-async def replay_run_events(run_id: str, after_seq: int = 0, request: HTTPRequest = None):
+@storage_endpoint
+def replay_run_events(run_id: str, after_seq: int = 0, request: HTTPRequest = None):
     """增量回放一次运行的事件流（断线恢复入口）。
 
     客户端记录已消费的最大 seq，重连后带 after_seq 续读，
@@ -798,7 +825,8 @@ class RunCancelInput(BaseModel):
 
 
 @app.post("/runs/{run_id}/cancel", tags=["Runtime"], dependencies=_PROTECTED)
-async def cancel_run(run_id: str, body: RunCancelInput, request: HTTPRequest = None):
+@storage_endpoint
+def cancel_run(run_id: str, body: RunCancelInput, request: HTTPRequest = None):
     """取消一次运行：条件更新 running → cancelled，审计同事务落库。
 
     running 的三个终态（completed / failed / cancelled）由此全部可达；
@@ -822,7 +850,8 @@ async def cancel_run(run_id: str, body: RunCancelInput, request: HTTPRequest = N
 
 
 @app.get("/conversations/{conv_id}/messages", tags=["Runtime"], dependencies=_SIGNED_IN)
-async def get_conversation_messages(
+@storage_endpoint
+def get_conversation_messages(
     conv_id: str, limit: int = 100,
     before_id: Annotated[Optional[int], Query(gt=0, le=2**63 - 1)] = None,
     request: HTTPRequest = None,
@@ -856,7 +885,8 @@ def visible_ticket(ticket, request):
 
 
 @app.get("/handoffs", tags=["Handoff"], dependencies=_STAFF)
-async def list_handoffs(
+@storage_endpoint
+def list_handoffs(
     request: HTTPRequest = None,
     status: Optional[str] = "pending", limit: int = 50,
     q: Annotated[str, Query(max_length=100)] = "",
@@ -872,7 +902,8 @@ async def list_handoffs(
 
 
 @app.get("/handoffs/{ticket_id}", tags=["Handoff"], dependencies=_STAFF)
-async def get_handoff(ticket_id: str, request: HTTPRequest = None):
+@storage_endpoint
+def get_handoff(ticket_id: str, request: HTTPRequest = None):
     scope = services(request)
     _runtime = scope.runtime
     if _runtime is None:
@@ -884,7 +915,8 @@ async def get_handoff(ticket_id: str, request: HTTPRequest = None):
 
 
 @app.post("/handoffs/{ticket_id}/resolve", tags=["Handoff"], dependencies=_STAFF)
-async def resolve_handoff(ticket_id: str, body: HandoffResolveInput, request: HTTPRequest = None):
+@storage_endpoint
+def resolve_handoff(ticket_id: str, body: HandoffResolveInput, request: HTTPRequest = None):
     """人工裁决升级工单（人工确认门）。
 
     裁决串行在 pending 状态上：并发或重复提交只有一个生效，其余返回 409，
@@ -894,9 +926,6 @@ async def resolve_handoff(ticket_id: str, body: HandoffResolveInput, request: HT
     _runtime = scope.runtime
     if _runtime is None:
         raise HTTPException(503, "服务未就绪")
-    ticket = _runtime.get_handoff(ticket_id)
-    if ticket is None:
-        raise HTTPException(404, "工单不存在")
     if request is not None:
         request.state.decision = body.decision
     if body.decision == "revise" and not body.note.strip():
@@ -915,6 +944,8 @@ async def resolve_handoff(ticket_id: str, body: HandoffResolveInput, request: HT
     )
     if resolved is None:
         ticket = _runtime.get_handoff(ticket_id)
+        if ticket is None:
+            raise HTTPException(404, "工单不存在")
         raise HTTPException(
             409,
             detail={
@@ -929,7 +960,8 @@ async def resolve_handoff(ticket_id: str, body: HandoffResolveInput, request: HT
 
 
 @app.get("/audit", tags=["Runtime"], dependencies=_PROTECTED)
-async def list_audit(action: str = "", resource_type: str = "", resource_id: str = "",
+@storage_endpoint
+def list_audit(action: str = "", resource_type: str = "", resource_id: str = "",
                      limit: int = 100, actor: str = "", request: HTTPRequest = None):
     """审计流水查询：与业务写入同事务产生，支撑事后追责与合规检查。"""
     scope = services(request)

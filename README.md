@@ -82,9 +82,9 @@ export CREDITLIFE_SENTINEL_MASTER=creditlife
 export CREDITLIFE_SESSION_NAMESPACE=creditlife-qa
 ```
 
-- 配置 DSN 后优先使用 PostgreSQL。每个进程为每个租户维护一条同步连接，在专用数据库内使用独立的 `creditlife_<tenant>` schema。应用账号需能创建和维护这些 schema。租约按数据库时钟计算。应用按已认证身份选择 schema，共用数据库角色，数据库角色本身能访问多个租户。
+- 配置 DSN 后优先使用 PostgreSQL。每个进程为每个租户维护一个有上限的连接池，在专用数据库内使用独立的 `creditlife_<tenant>` schema。应用账号需能创建和维护这些 schema。租约按数据库时钟计算。应用按已认证身份选择 schema，共用数据库角色，数据库角色本身能访问多个租户。
 - Sentinel 同时接管登录会话以及完整模式的 Redis 工作记忆和摘要，覆盖工作记忆的 `REDIS_URL`。可分别注入 `CREDITLIFE_SENTINEL_USER`、`CREDITLIFE_SENTINEL_PASSWORD` 与 `CREDITLIFE_SESSION_REDIS_USER`、`CREDITLIFE_SESSION_REDIS_PASSWORD`。命名空间仅隔离登录会话，不同环境请使用独立 Redis。离线模式从业务库取最近消息。完整模式的 ChromaDB 和账号文件仍需另行保障一致性。
-- PostgreSQL 仅连接可写节点。切换由外部管理，演练先确认 WAL 追平、停旧主、再提升备库。连接中断可能返回 503，下次请求重新选取可写节点。先查运行、消息或工单版本核实写入结果，避免盲目重放。Redis 由 Sentinel 自动选主，切换中可能需重新登录。退出时先把撤销记录写入业务库，防止 Redis 旧键复活。异步复制仍可能丢失尚未同步的数据。
+- PostgreSQL 仅连接可写节点。支持下方 Patroni 自动选主，也保留先确认 WAL 追平、停旧主、再提升备库的手动演练。连接中断可能返回 503，下次请求重新选取可写节点。先查运行、消息或工单版本核实写入结果，避免盲目重放。Redis 由 Sentinel 自动选主，切换中可能需重新登录。退出时先把撤销记录写入业务库，防止 Redis 旧键复活。异步复制仍可能丢失尚未同步的数据。
 
 **从 SQLite 迁移**。先停所有写入，备份并核对租户和未完成运行，逐租户导入空目标。只读打开源库，排除临时会话锁，事务内按表校验行数、内容摘要和序列起点。相同快照重复导入会跳过，不校验此后新增的数据。出现错误时修复原因再导入。切换后若已产生新写入，不能直接退回旧库。
 
@@ -102,6 +102,30 @@ export CREDITLIFE_SESSION_NAMESPACE=creditlife-qa
 TEST_PG_BIN="$(pg_config --bindir)" TEST_REDIS_SERVER="$(command -v redis-server)" \
   CREDITLIFE_OFFLINE=1 .venv/bin/python -m pytest -q
 ```
+
+### PostgreSQL 自动选主与并发演练
+
+应用不自行提升数据库。多主机模式把三个 PostgreSQL 地址写入同一条 `CREDITLIFE_POSTGRES_DSN`，由 Patroni 管理每个数据库节点，三个 etcd 成员保存选主状态。将 [同步复制配置](config/patroni-dcs.json) 作为新集群的 `bootstrap.dcs`。这是本机测试实际加载的参数片段。各节点还需要独立名称、PGDATA、监听地址、复制身份和协调服务地址。已初始化的集群需通过 Patroni 动态配置管理变更。应用仍可连接原有单库。
+
+- **接任条件**。演练同时检查 Patroni 的 `/primary`、`/sync` 和数据库的 `pg_stat_replication`。只有一个主库且已登记同步备库，才开始故障注入。仅看到 PostgreSQL 处于 streaming 不能确认候选资格。旧主失去 etcd 续租能力时由 Patroni 降级，恢复后作为副本追赶。
+- **写入边界**。严格同步模式要求一个同步副本，应用连接显式启用 `synchronous_commit=on`。复制不可达可能阻塞提交。协调服务不可达且租约失效时应停止写入。对断连、超时或 503 先核对业务记录，尤其是取消等待同步复制的提交。使用工单版本判断能否再次操作。禁止双边手动提主。实际跨主机还需独立故障域、访问控制、证书、监控和可靠的旧主隔离措施。参见 [Patroni 复制模式](https://patroni.readthedocs.io/en/latest/replication_modes.html) 和 [Watchdog](https://patroni.readthedocs.io/en/latest/watchdog.html)。
+- **容量**。每个工作进程为每个租户按需建池，`CREDITLIFE_PG_POOL_SIZE` 默认 6，范围 1–64。每池最多排队 64 个申请，等待连接超过 3 秒返回 503。总连接上限按实例数 × 每实例进程数 × 租户数 × 池上限计算，另留复制、管理和迁移余量。该等待时间不限制已执行的事务。工单、审计、对话写入等同步操作使用工作线程，单个事务始终占用同一连接。
+
+自动选主测试需要 PostgreSQL 16、etcd 3.5、Patroni 4.1.6，完整回归另需 Redis。以下命令只在本机起临时实例，测试不复用应用 DSN。若未提供 `TEST_ETCD` 或 `TEST_PATRONI`，自动选主用例会跳过。观察演练可给 pytest 加 `-s`，日志中会出现故意断开的连接。
+
+```bash
+.venv/bin/python -m pip install -r requirements-ha.txt
+export CREDITLIFE_OFFLINE=1
+export TEST_PG_BIN="$(pg_config --bindir)"
+export TEST_ETCD="$(command -v etcd)"
+export TEST_PATRONI="$PWD/.venv/bin/patroni"
+export TEST_REDIS_SERVER="$(command -v redis-server)"
+.venv/bin/python -m pytest -q tests/test_patroni.py
+TEST_PG_CLIENTS=64 TEST_PG_REQUESTS=2049 .venv/bin/python -m pytest -qs tests/test_pg_load.py
+.venv/bin/python -m pytest -q
+```
+
+压力测试使用一个离线 Uvicorn 进程、独立的 PostgreSQL 主库和持久 HTTP 客户端。每组先争抢同一工单，再锁定一张独立工单 500 毫秒并读取其他工单。剩余 2,048 张分别领取，统计吞吐和延迟，最后直接查库核对版本和审计数。单库压测与三节点故障演练分别进行。
 
 ## 1. Product Problem｜业务痛点
 

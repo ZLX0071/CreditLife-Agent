@@ -1,0 +1,17 @@
+{
+  "ttl": 20,
+  "loop_wait": 2,
+  "retry_timeout": 3,
+  "synchronous_mode": true,
+  "synchronous_mode_strict": true,
+  "synchronous_node_count": 1,
+  "check_timeline": true,
+  "failsafe_mode": false,
+  "postgresql": {
+    "use_pg_rewind": true,
+    "parameters": {
+      "synchronous_commit": "on",
+      "wal_log_hints": "on"
+    }
+  }
+}

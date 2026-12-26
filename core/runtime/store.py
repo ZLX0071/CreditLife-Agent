@@ -141,6 +141,7 @@ class RuntimeStore:
     _write_lock = ""
     _match = "instr"
     _event_return = ""
+    _ticket_return = ""
 
     def _clock(self):
         return datetime.now(timezone.utc)
@@ -578,36 +579,35 @@ class RuntimeStore:
                 return None
             if expected_version is not None and row["version"] != expected_version:
                 return None
-            owner = self._ticket(row)["assignee"]
+            instant = self._clock()
+            now = instant.isoformat(timespec="milliseconds")
+            owner = self._ticket(row, now)["assignee"]
             if (owner and owner != resolver) or (decision == "release" and not owner):
                 return None
-            now = self._now()
-            until = (self._clock() + timedelta(minutes=5)).isoformat(timespec="milliseconds")
+            until = (instant + timedelta(minutes=5)).isoformat(timespec="milliseconds")
             if decision == "revise":
                 # Unclaimed tickets stay open for collaborative revision.
-                conn.execute(
+                changed = conn.execute(
                     "UPDATE handoff_tickets SET revision_note=?, revision_count=revision_count+1, "
-                    "version=version+1, assignee=?, lease_until=?, revised_by=? WHERE ticket_id=?",
+                    "version=version+1, assignee=?, lease_until=?, revised_by=? WHERE ticket_id=?" + self._ticket_return,
                     (mask_pii(note), owner, until if owner else None, resolver, ticket_id),
                 )
             elif decision in ("claim", "release"):
-                conn.execute(
-                    "UPDATE handoff_tickets SET assignee=?, lease_until=?, version=version+1 WHERE ticket_id=?",
+                changed = conn.execute(
+                    "UPDATE handoff_tickets SET assignee=?, lease_until=?, version=version+1 WHERE ticket_id=?" + self._ticket_return,
                     (resolver if decision == "claim" else None, until if decision == "claim" else None, ticket_id),
                 )
             else:
-                conn.execute(
+                changed = conn.execute(
                     "UPDATE handoff_tickets SET status=?, resolved_at=?, resolver=?, "
-                    "assignee=NULL, lease_until=NULL, version=version+1 WHERE ticket_id=?",
+                    "assignee=NULL, lease_until=NULL, version=version+1 WHERE ticket_id=?" + self._ticket_return,
                     (_TICKET_DECISIONS[decision], now, resolver, ticket_id),
                 )
             if decision == "revise":
-                current = conn.execute("SELECT revision_count FROM handoff_tickets WHERE ticket_id=?",
-                                       (ticket_id,)).fetchone()
                 conn.execute(
                     "INSERT INTO run_events(run_id,type,payload,created_at) VALUES(?,?,?,?)",
                     (row["run_id"], "handoff.revision_requested", _masked_json({
-                        "ticket_id": ticket_id, "note": note, "revision_count": current["revision_count"],
+                        "ticket_id": ticket_id, "note": note, "revision_count": row["revision_count"] + 1,
                     }), now),
                 )
             actions = {"claim": "claimed", "release": "released", "revise": "revised",
@@ -620,6 +620,8 @@ class RuntimeStore:
                  _masked_json({"note": note, "resolver": resolver, "version": row["version"] + 1,
                                "role": actor_role, "status": 200}), resolver),
             )
+            if self._ticket_return:
+                return self._ticket(changed.fetchone(), now)
             return self.get_handoff(ticket_id)
 
     # ── 审计 ─────────────────────────────────────────────────────────────────

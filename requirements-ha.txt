@@ -1,0 +1,3 @@
+# Optional local PostgreSQL failover drill. PostgreSQL and etcd binaries are separate.
+-r requirements-offline.txt
+patroni[etcd3,psycopg3]==4.1.6

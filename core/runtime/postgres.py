@@ -1,4 +1,5 @@
 """A tenant-specific PostgreSQL backend for the runtime repository."""
+import os
 import re
 import threading
 from contextlib import contextmanager
@@ -6,6 +7,7 @@ from contextlib import contextmanager
 import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
 from .store import RuntimeStore, _SCHEMA
 
@@ -15,78 +17,90 @@ class StorageUnavailable(RuntimeError):
 
 
 class Database:
-    """One synchronous connection per worker and tenant. Never replay a transaction."""
+    """Pin a connection to the calling thread for each synchronous transaction."""
 
     def __init__(self, dsn, schema):
-        self.dsn = dsn
         self.schema = schema
-        self.lock = threading.RLock()
-        self.connection = None
-        self.depth = 0
+        self.local = threading.local()
+        size = int(os.getenv("CREDITLIFE_PG_POOL_SIZE", "6"))
+        if not 1 <= size <= 64:
+            raise ValueError("CREDITLIFE_PG_POOL_SIZE must be 1..64")
+        self.pool = ConnectionPool(
+            dsn, min_size=0, max_size=size, timeout=3, max_waiting=64,
+            kwargs=dict(autocommit=True, row_factory=dict_row, connect_timeout=3,
+                        target_session_attrs="read-write"),
+            configure=self._configure, open=True,
+        )
+
+    def _configure(self, conn):
+        conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(self.schema)))
+        conn.execute("SET TIME ZONE 'UTC'")
+        conn.execute("SET lock_timeout = '5s'")
+        conn.execute("SET statement_timeout = '15s'")
+        conn.execute("SET synchronous_commit = on")
+
+    @property
+    def connection(self):
+        return getattr(self.local, "conn", None)
 
     def close(self):
-        with self.lock:
-            if self.connection is not None:
-                self.connection.close()
-                self.connection = None
+        self.pool.close()
 
     @contextmanager
     def access(self):
-        with self.lock:
-            try:
-                if self.connection is None:
-                    self.connection = psycopg.connect(
-                        self.dsn, autocommit=True, row_factory=dict_row,
-                        target_session_attrs="read-write", connect_timeout=3,
-                    )
-                    self.connection.execute(sql.SQL("SET search_path TO {}").format(
-                        sql.Identifier(self.schema)))
-                    self.connection.execute("SET TIME ZONE 'UTC'")
-                    self.connection.execute("SET lock_timeout = '5s'")
-                    self.connection.execute("SET statement_timeout = '15s'")
-                yield self.connection
-            except (psycopg.OperationalError, psycopg.InterfaceError,
-                    psycopg.errors.ReadOnlySqlTransaction):
-                if self.depth:
+        if self.connection is not None:
+            yield self.connection
+            return
+        try:
+            with self.pool.connection() as conn:
+                try:
+                    yield conn
+                except (psycopg.OperationalError, psycopg.InterfaceError,
+                        psycopg.errors.ReadOnlySqlTransaction):
+                    conn.close()
                     raise
-                self.close()
-                raise StorageUnavailable("业务存储暂不可用，请先核对写入结果") from None
+        except (psycopg.OperationalError, psycopg.InterfaceError,
+                psycopg.errors.ReadOnlySqlTransaction):
+            raise StorageUnavailable("业务存储暂不可用，请先核对写入结果") from None
 
     def execute(self, statement, params=()):
-        # Only static repository SQL uses qmark parameters; never interpolate values.
+        # Normal psycopg cursors buffer results before returning the connection.
         with self.access() as conn:
             return conn.execute(statement.replace("?", "%s"), params)
 
     @contextmanager
     def transaction(self):
+        if self.connection is not None:
+            yield self
+            return
         with self.access() as conn:
-            if self.depth:
-                yield self
-                return
-            self.depth += 1
+            self.local.conn = conn
             try:
                 with conn.transaction():
                     yield self
             finally:
-                self.depth -= 1
+                del self.local.conn
 
 
 class PostgresStore(RuntimeStore):
     _write_lock = " FOR UPDATE"
     _match = "strpos"
     _event_return = " RETURNING id"
+    _ticket_return = " RETURNING *"
 
     def __init__(self, dsn, tenant):
         if not re.fullmatch("[a-z][a-z0-9_-]{0,30}", tenant):
             raise ValueError("invalid tenant")
         self.schema = "creditlife_" + tenant
         self._conn = Database(dsn, self.schema)
-        self._lock = self._conn.lock
         try:
             self._initialize()
         except Exception:
             self.close()
             raise
+
+    def close(self):
+        self._conn.close()
 
     def _initialize(self):
         with self._tx() as db:
