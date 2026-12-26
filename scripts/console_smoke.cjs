@@ -55,6 +55,8 @@ async function collaboration(browser,width){
   await kim.bringToFront()
   await kim.evaluate(()=>window.dispatchEvent(new Event('focus')))
   await kim.locator('#updates').waitFor()
+  await kim.getByText(/当前无权查看客户内容/).waitFor()
+  assert.equal(await kim.locator('#queue .transcript').count(),0)
   await act(kim,'revise')
   await kim.getByText(/草稿已保留/).waitFor()
   assert.equal(await kim.inputValue('#queue input'),'坐席乙的草稿')

@@ -258,6 +258,22 @@ class RuntimeStore:
                 conn.execute("INSERT INTO local_docs(title,content) VALUES(?,?) "
                              "ON CONFLICT(title) DO UPDATE SET content=excluded.content", (title, content))
 
+    def bind_chat_session(self, conv_id, owner, session):
+        """Pin once, including migrated owner-verified conversations.
+
+        Use the shared, migrated record store with an exact primary key.
+        Prefix queries must never be used for a client-provided identifier.
+        """
+        with self._tx() as db:
+            if not self.can_read_chat(conv_id, owner, "customer"):
+                return False
+            key = "chat-session:" + conv_id
+            payload = json.dumps({"session": session})
+            db.execute("INSERT INTO desk_records(record_key,owner,version,payload) "
+                       "VALUES(?,?,1,?) ON CONFLICT(record_key) DO NOTHING", (key, owner, payload))
+            return bool(db.execute("SELECT 1 FROM desk_records WHERE record_key=? AND owner=? AND payload=?",
+                                   (key, owner, payload)).fetchone())
+
     def can_read_chat(self, conv_id: str, subject: str, role: str) -> bool:
         if role == "admin":
             return True
@@ -266,9 +282,36 @@ class RuntimeStore:
         ).fetchone()
         if owner and owner["user_id"] == subject:
             return True
-        return role == "agent" and bool(self._conn.execute(
-            "SELECT 1 FROM handoff_tickets WHERE conv_id=? LIMIT 1", (conv_id,)
-        ).fetchone())
+        if role != "agent":
+            return False
+        return self.agent_transcript(conv_id, subject.rsplit(":", 1)[-1], limit=1) is not None
+
+    def agent_transcript(self, conv_id, agent, *, limit=100, before_id=None):
+        """Restrict transcript to activity through the latest accessible handoff.
+
+        A later private chat turn is not part of a previous ticket. Service
+        replies and supplements are stored against the original ticket run.
+        """
+        with self._tx() as db:
+            row = db.execute(
+                "SELECT * FROM handoff_tickets WHERE conv_id=? ORDER BY rowid DESC LIMIT 1" + self._write_lock,
+                (conv_id,),
+            ).fetchone()
+            if not row:
+                return None
+            ticket = self._ticket(row)
+            if not ((ticket["status"] == HANDOFF_PENDING and ticket["assignee"] in (None, agent))
+                    or (ticket["status"] == HANDOFF_ACCEPTED and ticket["resolver"] == agent)):
+                return None
+            rows = db.execute(
+                "SELECT m.id, m.conv_id, m.run_id, m.role, m.content, m.created_at FROM messages m "
+                "JOIN runs r ON m.run_id=r.run_id AND r.conv_id=m.conv_id "
+                "WHERE m.conv_id=? AND r.user_id=? AND (CAST(? AS BIGINT) IS NULL OR m.id < ?) "
+                "AND r.rowid <= (SELECT rowid FROM runs WHERE run_id=? AND conv_id=?) "
+                "ORDER BY m.id DESC LIMIT ?",
+                (conv_id, ticket["user_id"], before_id, before_id, ticket["run_id"], conv_id, max(1, min(limit, 500))),
+            ).fetchall()
+            return [dict(row) for row in reversed(rows)]
 
     def claim_conversation(self, conv_id: str, user_id: str) -> bool:
         """Bind before loading any context. Legacy rows used an empty owner."""
@@ -584,12 +627,18 @@ class RuntimeStore:
 
     def list_handoffs(
         self, status: Optional[str] = None, limit: int = 50, *, q: str = "", offset: int = 0,
+        searching_agent: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         clauses, args = [], []
         if status:
             clauses.append("status = ?")
             args.append(status)
         if q.strip():
+            # Hidden summary and note fields cannot become a search oracle.
+            if searching_agent:
+                clauses.append("((status='pending' AND (assignee IS NULL OR assignee=? OR lease_until<=?)) "
+                               "OR (status!='pending' AND resolver=?))")
+                args.extend([searching_agent, self._now(), searching_agent])
             clauses.append("(" + " OR ".join(
                 f"{self._match}(lower({column}), ?) > 0"
                 for column in ("ticket_id", "summary", "revision_note")

@@ -21,6 +21,8 @@ def main(tenants=("default",)):
             codes[key] = code
             records[key] = {"role": role, "name": name, "tenant": tenant,
                             "digest": hashlib.sha256(code.encode()).hexdigest()}
+            if role == "customer":
+                records[key]["account_id"] = secrets.token_hex(16)
             if name == "observer":
                 records[key]["permissions"] = []
     try:

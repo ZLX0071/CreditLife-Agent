@@ -289,12 +289,12 @@ function ticket(t,notice=''){
   append(header,'span','P'+t.priority+' · '+statusNames[t.status],t.priority===1?'urgent':'')
   append(a,'small',t.ticket_id+' · '+new Date(t.created_at).toLocaleString('zh-CN',{hour12:false})+' · 版本 '+t.version)
   if(notice)append(a,'p',notice,'notice').setAttribute('role','alert')
-  append(a,'p',t.summary)
+  append(a,'p',t.summary||'仅显示工单状态，当前无权查看客户内容。','ticket-summary')
   if(t.revision_note){
-    append(a,'p','修订意见 · '+t.revision_note)
-    if(t.revised_by)append(a,'small','第 '+t.revision_count+' 次修订 · '+t.revised_by)
+    append(a,'p','修订意见 · '+t.revision_note,'ticket-revision')
+    if(t.revised_by)append(a,'small','第 '+t.revision_count+' 次修订 · '+t.revised_by,'ticket-revision')
   }
-  if(identity.permissions.includes('history'))transcript(a,t)
+  if(t.conv_id&&identity.permissions.includes('history'))transcript(a,t)
   const pending=t.status==='pending'
   const mine=t.assignee===identity.name
   const available=pending&&(!t.assignee||mine)
@@ -363,6 +363,13 @@ async function checkQueue(){
       const params=new URLSearchParams({...activeFilters,offset:i,limit})
       const {items}=await api('/handoffs?'+params)
       if(id!==generation)return
+      // A lease change may revoke history access while a local draft is open.
+      const fresh=new Map(items.map(t=>[t.ticket_id,t]))
+      for(const card of batch){
+        if(fresh.get(card.dataset.id)?.conv_id)continue
+        card.querySelectorAll('details,.ticket-revision').forEach(el=>el.remove())
+        card.querySelector('.ticket-summary').textContent='仅显示工单状态，当前无权查看客户内容。'
+      }
       const changed=batch.some((card,j)=>{
         const t=items[j]
         return !t||t.ticket_id!==card.dataset.id||String(t.version)!==card.dataset.version||

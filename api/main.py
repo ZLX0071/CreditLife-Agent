@@ -32,9 +32,11 @@ from pydantic import BaseModel, Field
 from api import desk
 from core.config import DEFAULT_MODEL
 from core.intent_recognizer import is_crisis as detect_crisis
+from core.query_subject import DENY, CONFIRM, subject_reply
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from core.runtime import (
+    AccountAccess, check_target_fields,
     RUN_ACTIVE, HANDOFF_PENDING, RuntimeStore, PostgresStore, StorageUnavailable, authenticate, require_agent,
     require_api_key, load_accounts, login, logout, bindings, Sessions, mask_pii,
 )
@@ -418,10 +420,10 @@ async def storage_unavailable(request, exc):
 
 
 # ── 请求/响应模型 ─────────────────────────────────────────────────────────────
-class ChatRequest(BaseModel):
+class ChatRequest(BaseModel, extra="allow"):
     message:     str = Field(max_length=4000, pattern=r"\S")
     user_id:     str = Field(default="anonymous", pattern=r"\S")
-    conv_id:     Optional[str] = None
+    conv_id:     Optional[str] = Field(default=None, min_length=1, max_length=128, pattern=r"^[^\s/\x00]+$")
 
 
 class ChatResponse(BaseModel):
@@ -542,8 +544,20 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
     conv_id = req.conv_id or str(uuid.uuid4())
     run_id = str(uuid.uuid4())
 
-    if not await run_in_threadpool(_runtime.claim_conversation, conv_id, req.user_id):
-        raise HTTPException(403, "会话归属不匹配，请新建会话")
+    access = None
+    if who and who.role == "customer":
+        access = AccountAccess.require(request, body=req, conversation=conv_id)
+    elif who:
+        check_target_fields(request, req)
+
+    def open_conversation():
+        with _runtime.atomic():
+            if not _runtime.claim_conversation(conv_id, req.user_id):
+                raise HTTPException(403, "会话归属不匹配，请新建会话")
+            if access:
+                access.verify(request)
+
+    await run_in_threadpool(open_conversation)
     # The memory backend also queries by user alone (profile and fallback).
     # Keep these lookups inside this chat, even for two chats from the same login.
     memory_scope = f"chat:{len(req.user_id)}:{req.user_id}:{conv_id}"
@@ -579,6 +593,9 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
             for m in mem_ctx.recent_messages[-5:]
         ] if mem_ctx.recent_messages else None
 
+        restricted = ""
+        if who and not detect_crisis(req.message):
+            restricted = subject_reply(req.message, history, offline=request.app.state.offline)
         intent_result = await _orchestrator.recognize_intent(req.message, history=history)
 
         # 修订意见回流：会话内有带修订意见的 pending 工单时，本轮运行自动
@@ -630,6 +647,23 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
         # 3. 执行
         result = await _orchestrator.run(orch_req)
 
+        # Enforce the response boundary even if a future agent or RAG path
+        # returns data in conflict with the pre-routing decision.
+        if restricted:
+            from agents.agent_orchestrator import guard_reply
+            # Compose exclusively from deterministic policy text. Do not
+            # trust an agent's guarded flag or an echoed refusal prefix.
+            decision = guard_reply(req.message, history, offline=request.app.state.offline)
+            result.response = decision[0] if decision else restricted
+            if result.escalated:
+                result.response += "\n已标记为人工升级处理。"
+            result.tools_used = []
+            result.tool_traces = []
+            if result.service_topic not in ("fraud", "overdue") or not result.escalated:
+                result.service_topic = ""
+            result.guarded = True
+        if who and not access and result.service_topic == "bill":
+            raise HTTPException(403, "个人账单需要客户身份")
         if (request is not None and request.app.state.offline and who.role == "customer"
                 and not result.escalated and not getattr(result, "guarded", False)
                 and desk.duplicate(req.message)):
@@ -650,6 +684,8 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
 
         def commit_turn():
             nonlocal ticket_id
+            if access:
+                access.verify(request, refresh=True)
             with _runtime.atomic():
                 if not _runtime.heartbeat_turn_lock(conv_id, lock_token):
                     raise HTTPException(409, "会话处理已超时，请重试")
@@ -714,6 +750,9 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
                         "agent_type": result.agent_type.value,
                         "escalated": result.escalated,
                         "tools_used": result.tools_used,
+                        "account_scope": ("denied" if restricted == DENY else "clarify" if restricted == CONFIRM
+                                          else "public" if restricted else "self" if access else "operator"),
+                        "guarded": bool(getattr(result, "guarded", False)),
                         "latency_ms": round(result.latency_ms, 1),
                         "ticket_id": ticket_id,
                     },
@@ -764,8 +803,9 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
             intent_source_scores=intent_result.source_scores,
         )
     except HTTPException as exc:
-        if exc.status_code == 409:
-            await run_in_threadpool(_runtime.cancel_run, run_id, reason="turn_conflict", actor="system")
+        if exc.status_code in (401, 403, 409, 503):
+            reason = "turn_conflict" if exc.status_code == 409 else "access_unavailable"
+            await run_in_threadpool(_runtime.cancel_run, run_id, reason=reason, actor="system")
         raise
     except StorageUnavailable:
         raise
@@ -910,8 +950,15 @@ def get_conversation_messages(
         raise HTTPException(503, "服务未就绪")
     if request is not None:
         who = authenticate(request)
-        if "history" not in who.permissions and who.role == "agent":
-            raise HTTPException(403, "无对话查看权限")
+        if who.role == "customer":
+            AccountAccess.require(request, conversation=conv_id).verify(request)
+        if who.role == "agent":
+            if "history" not in who.permissions:
+                raise HTTPException(403, "无对话查看权限")
+            messages = _runtime.agent_transcript(conv_id, who.name, limit=limit, before_id=before_id)
+            if messages is None:
+                raise HTTPException(403, "无权读取该会话")
+            return {"conv_id": conv_id, "messages": messages}
         if not _runtime.can_read_chat(conv_id, who.subject, who.role):
             raise HTTPException(403, "无权读取该会话")
     return {"conv_id": conv_id, "messages": _runtime.list_messages(conv_id, limit=limit, before_id=before_id)}
@@ -928,7 +975,12 @@ class HandoffResolveInput(BaseModel):
 def visible_ticket(ticket, request):
     if request is None or require_agent(request).role == "admin":
         return ticket
-    return {k: v for k, v in ticket.items() if k not in {"draft", "user_id", "run_id"}}
+    hidden = {"draft", "user_id", "run_id"}
+    who = require_agent(request)
+    if ("history" not in who.permissions or ticket.get("assignee") not in (None, who.name)
+            or (ticket["status"] != HANDOFF_PENDING and ticket.get("resolver") != who.name)):
+        hidden.update({"conv_id", "summary", "revision_note", "revised_by"})
+    return {k: v for k, v in ticket.items() if k not in hidden}
 
 
 @app.get("/handoffs", tags=["Handoff"], dependencies=_STAFF)
@@ -944,7 +996,11 @@ def list_handoffs(
     _runtime = scope.runtime
     if _runtime is None:
         raise HTTPException(503, "服务未就绪")
-    items = _runtime.list_handoffs(status=status, limit=limit, q=q, offset=offset)
+    if request is not None and q.strip() and "history" not in require_agent(request).permissions:
+        raise HTTPException(403, "无工单内容检索权限")
+    staff = require_agent(request) if request is not None else None
+    items = _runtime.list_handoffs(status=status, limit=limit, q=q, offset=offset,
+                                   searching_agent=staff.name if staff and staff.role == "agent" else None)
     return {"items": [visible_ticket(t, request) for t in items]}
 
 

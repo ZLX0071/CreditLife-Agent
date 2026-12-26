@@ -710,7 +710,7 @@ _GUARDS = (
 )
 
 
-def _guard(message: str, history=None, *, offline=False) -> Optional[Tuple[str, bool]]:
+def guard_reply(message: str, history=None, *, offline=False) -> Optional[Tuple[str, bool]]:
     compact = re.sub(r"[\W_]+", "", normalize(message)).casefold()
     matches = [(reply, escalate) for pattern, reply, escalate in _GUARDS if re.search(pattern, compact)]
     privacy = subject_reply(message, history, offline=offline)
@@ -875,7 +875,7 @@ class AgentOrchestrator:
             req.entities = req.entities or intent_result.entities
 
         decision = self._route_decision(req)
-        guard = None if is_crisis(req.message) else _guard(req.message, req.history, offline=self.offline)
+        guard = None if is_crisis(req.message) else guard_reply(req.message, req.history, offline=self.offline)
         turn = resolve(req.message, req.history) if self.offline and not is_crisis(req.message) else None
         topic = turn.topic if turn else ""
         if guard:

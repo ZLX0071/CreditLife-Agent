@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from api import intake
 from core.service_guides import GUIDES, plan
 from api.desk_metrics import metrics, risk
-from core.runtime import authenticate, mask_pii
+from core.runtime import AccountAccess, authenticate, check_target_fields, mask_pii
 
 router = APIRouter(prefix="/desk", tags=["Offline service desk"])
 PRODUCT = "演示信用卡"
@@ -26,7 +26,7 @@ def duplicate(message):
             and risk([dict(by="客户", text=message)]) == "交易争议")
 
 
-class Command(BaseModel):
+class Command(BaseModel, extra="allow"):
     action: str
     topic: str = Field("dispute", max_length=24)
     option: str = Field("", max_length=40)
@@ -63,8 +63,12 @@ def quote(periods):
     return plan(periods)
 
 
-def scope(request):
+def scope(request, body=None):
     who = authenticate(request)
+    if who.role == "customer":
+        AccountAccess.require(request, body=body)
+    else:
+        check_target_fields(request, body)
     require(request.app.state.offline, 404, "仅离线模拟可用")
     require(who.role != "agent" or {"history", "accept"} <= who.permissions)
     return who, request.app.state.tenants[who.tenant].runtime
@@ -117,6 +121,9 @@ def snapshot(db, who, periods):
     rows.sort(key=lambda r: r["created"], reverse=True)
     rows.sort(key=lambda r: ("review" in r, r["risk"] not in ("危机", "疑似欺诈")))
     result = dict(guides=intake.catalog(db._now()[:10]), policy=current(db), cases=[visible(r, who) for r in rows])
+    if who.role == "agent":
+        assigned = {row["topic"] for row in rows if row["mine"]}
+        result["guides"] = {k: guide for k, guide in result["guides"].items() if k in assigned}
     if who.role == "customer":
         result["selfConfirmed"] = bool(db.desk_records("self:", who.subject)) and not any(r["topic"] == "dispute" for r in rows)
         prefs = db.desk_records("prefs:", who.subject)
@@ -135,7 +142,7 @@ def snapshot(db, who, periods):
     return result
 
 
-def submit(db, who, cmd):
+def submit(db, who, cmd, request):
     require(who.role == "customer")
     require(cmd.confirmed and cmd.version == 0, 422, "请核对并确认模拟申请")
     topic = cmd.topic
@@ -145,6 +152,7 @@ def submit(db, who, cmd):
     if cmd.conversation:
         require(db.can_read_chat(conv, who.subject, "customer"))
     require(db.claim_conversation(conv, who.subject), 409)
+    AccountAccess.require(request, conversation=conv).verify(request)
     run = str(uuid4())
     db.create_run(run, conv, who.subject, intent="card_dispute" if topic == "dispute" else topic)
     text = mask_pii(cmd.text.strip())
@@ -244,10 +252,10 @@ def unsafe(text):
 
 @router.post("")
 def change(cmd: Command, request: Request):
-    who, db = scope(request)
+    who, db = scope(request, cmd)
     with db.atomic():
         if cmd.action == "submit":
-            return submit(db, who, cmd)
+            return submit(db, who, cmd, request)
         if cmd.action in ("propose", "publish", "decline"):
             govern(db, who, cmd)
         elif cmd.action == "self":

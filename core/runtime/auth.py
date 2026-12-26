@@ -22,14 +22,20 @@ class Identity:
     role: str
     tenant: str = "default"
     permissions: frozenset = ACTIONS
+    # Empty string is the historical self-only simulation, never a wildcard.
+    # Explicit null disables account services even with a valid session.
+    account_id: str | None = ""
 
     @property
     def subject(self):
         prefix = "" if self.tenant == "default" else self.tenant + ":"
-        return f"{prefix}principal:{self.role}:{self.name}"
+        owner = f"{prefix}principal:{self.role}:{self.name}"
+        if self.role == "customer" and self.account_id:
+            return f"{owner}:account:{self.account_id}"
+        return owner
 
     def binding(self, code_hash):
-        return digest(json.dumps([self.tenant, self.name, self.role, sorted(self.permissions), code_hash]))
+        return digest(json.dumps([self.tenant, self.name, self.role, sorted(self.permissions), self.account_id, code_hash]))
 
 
 def identity_file():
@@ -49,7 +55,7 @@ def load_accounts():
 
 @lru_cache(maxsize=1)
 def _validated_accounts(content):
-    accounts, seen = {}, set()
+    accounts, seen, grants = {}, set(), set()
     records = json.loads(content)
     if not isinstance(records, dict):
         raise ValueError("无效的工作台身份配置")
@@ -66,7 +72,16 @@ def _validated_accounts(content):
                 or (tenant, name) in seen or code_hash in accounts):
             raise ValueError("无效或重复的工作台身份")
         seen.add((tenant, name))
-        accounts[code_hash] = Identity(name, role, tenant, permissions)
+        account_id = record.get("account_id", "")
+        if "account_id" in record:
+            if role != "customer":
+                raise ValueError("只有客户可以绑定个人账户")
+            if account_id is not None:
+                if (not isinstance(account_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", account_id)
+                        or (tenant, account_id) in grants):
+                    raise ValueError("无效或重复的账户授权")
+                grants.add((tenant, account_id))
+        accounts[code_hash] = Identity(name, role, tenant, permissions, account_id)
     return accounts
 
 

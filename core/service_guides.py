@@ -57,7 +57,7 @@ def grounded_answer(topic, message, content):
         return next(sentence + "。" for sentence in content.split("。") if "上月" in sentence)
     if topic == "installment" and not detail_for(topic, message):
         message = re.sub(r"\s+", "", message)
-        terms = re.findall(r"(\d+)期", message)
+        terms = set(re.findall(r"(\d+)期", message))
         amounts = re.findall(r"[-+]?\d+(?:\.\d+)?", re.sub(r"\d+期", "", message))
         if (re.search(r"(?:元|块)[一二三四五六七八九0-9](?:毛|角|分(?!期))", message)
                 or any(not re.fullmatch(r"328(?:\.0{1,2})?", a) for a in amounts)
@@ -66,7 +66,8 @@ def grounded_answer(topic, message, content):
         if len(terms) > 1:
             return "请确认单一期数后试算，可选择 3、6 或 12 期。"
         if terms:
-            if terms[0] not in ("3", "6", "12"):
+            term = next(iter(terms))
+            if term not in ("3", "6", "12"):
                 return "该期数不支持。请选择 3、6 或 12 期。"
-            content += explain(int(terms[0]))
+            content += explain(int(term))
     return content
