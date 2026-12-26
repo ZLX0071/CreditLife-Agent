@@ -123,3 +123,37 @@ dialog::backdrop{background:radial-gradient(ellipse at 30% 0,#22625f,transparent
 .bar{height:62px}
 #chat{height:max(530px,calc(100dvh - 212px))}
 }
+
+.book{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
+.book>*{min-width:0}
+.book h3:not(:first-child){margin-top:22px}
+.book p,.book .entry{white-space:pre-wrap}
+.book select,.book button{margin:10px 8px 0 0}
+.book select{border:1px solid var(--line);padding:11px;border-radius:10px;background:white;color:var(--ink)}
+.book label,.book small{display:block;margin-top:12px;font-size:14px}
+.book textarea{display:block;width:100%;margin-top:6px;min-height:86px}
+.book .caution{color:#985219}
+.statement select{float:right;margin:0}
+.statement h2{padding:5px 0 18px;color:var(--teal)}
+.trade,.entry{border-top:1px solid var(--line);padding:14px 0}
+.trade{display:grid;grid-template-columns:1fr auto 32%;align-items:center;font-variant-numeric:tabular-nums}
+.trade b{text-align:right;font-size:18px}
+.trade small,.entry small{margin:0}
+.book details{margin:8px 0 16px}
+.book summary{color:var(--teal);cursor:pointer}
+@media(max-width:840px){.book{grid-template-columns:minmax(0,1fr)}nav{overflow-x:auto}.statement h2{font-size:19px}}
+.book input[type=checkbox]{width:auto;vertical-align:middle;margin:0 8px 2px 0;accent-color:var(--teal)}
+.measure{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}.measure b{text-align:right}
+
+.topics{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 18px}
+.topics:empty{display:none}
+.topics [aria-pressed=true]{color:white;border-color:var(--teal);background:var(--teal)}
+.application h2{font-size:21px}
+.application label select,.application input[type=number]{display:block;width:100%;margin:6px 0}
+.estimate:not(:empty){padding:14px;background:#e8f7f2;color:#075f55;border-radius:10px;font-variant-numeric:tabular-nums}
+.worklist{display:block;max-width:800px;margin:auto}
+@media(max-width:600px){.topics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}.topics button{font-size:13px;padding:9px 2px}}
+.payments{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:4px;margin-top:10px;font-variant-numeric:tabular-nums}.payments span{white-space:nowrap}
+.bubble .citation{margin:10px 0 0;border-top:1px solid var(--line);padding-top:8px;font-size:13px}
+.citation p{color:var(--ink);margin:9px 0;white-space:pre-line}
+.citation small{display:block;font-variant-numeric:tabular-nums}

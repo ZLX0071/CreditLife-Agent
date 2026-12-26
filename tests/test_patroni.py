@@ -8,6 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import psycopg
@@ -50,7 +51,7 @@ def stop(proc):
 
 
 @pytest.fixture
-def group(tmp_path):
+def group(tmp_path, request):
     env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "LC_ALL": "C"}
     with ExitStack() as stack:
         def launch(*cmd, cleanup_stack=stack):
@@ -59,27 +60,35 @@ def group(tmp_path):
             return proc
 
         numbers = set()
-        while len(numbers) < 18:
+        while len(numbers) < 21:
             numbers.add(port())
         clients, peers, db, api, links, replication = [[numbers.pop() for _ in range(3)] for _ in range(6)]
+        network = stack.enter_context(ExitStack())
+
+        def relay(listen, target, *options):
+            return launch(sys.executable, Path(__file__).with_name("tcp_link.py"),
+                          str(listen), str(target), *options, cleanup_stack=network)
+
+        # Peer URLs are separate from the client endpoints used by Patroni.
+        split = getattr(request, "param", None) == "peer_partition"
+        advertised = [numbers.pop() for _ in peers] if split else peers
+
+        def peer_links():
+            return [relay(public, local) for public, local in zip(advertised, peers)]
+
+        bridges = peer_links() if split else []
         names = ["pg0", "pg1", "pg2"]
-        members = ",".join(f"{name}=http://{addr(p)}" for name, p in zip(names, peers))
+        members = ",".join(f"{name}=http://{addr(p)}" for name, p in zip(names, advertised))
 
         for i, name in enumerate(names):
             peer, client = "http://" + addr(peers[i]), "http://" + addr(clients[i])
             launch(
                 ETCD, "--name", name, "--data-dir", tmp_path / ("etcd" + name),
                 "--initial-cluster", members, "--listen-peer-urls", peer,
-                "--initial-advertise-peer-urls", peer, "--listen-client-urls", client,
+                "--initial-advertise-peer-urls", "http://" + addr(advertised[i]), "--listen-client-urls", client,
                 "--advertise-client-urls", client, "--log-level", "error")
         http = stack.enter_context(httpx.Client(timeout=1, trust_env=False))
         wait(lambda: all(http.get(f"http://{addr(p)}/health").is_success for p in clients))
-
-        network = stack.enter_context(ExitStack())
-
-        def relay(listen, target):
-            return launch(sys.executable, Path(__file__).with_name("tcp_link.py"),
-                          str(listen), str(target), cleanup_stack=network)
 
         def link(i):
             return relay(links[i], clients[i])
@@ -125,6 +134,7 @@ def group(tmp_path):
                                "host all all 127.0.0.1/32 scram-sha-256"]},
                 "postgresql": {"listen": addr(db[i]), "connect_address": addr(replication[i]),
                                "bin_dir": BIN, "data_dir": str(data), "authentication": auth,
+                               "pgpass": str(tmp_path / (name + ".pgpass")),
                                "parameters": {"unix_socket_directories": ""}},
             }
             path = tmp_path / (name + ".yaml")
@@ -132,8 +142,8 @@ def group(tmp_path):
             stack.callback(cleanup, data)
             processes.append(patroni(i))
 
-        def dsn(indices):
-            hosts = ",".join(addr(db[i]) for i in indices)
+        def dsn(indices, ports=db):
+            hosts = ",".join(addr(ports[i]) for i in indices)
             return f"postgresql://postgres:{auth['superuser']['password']}@{hosts}/postgres"
 
         def ready(i, role="primary"):
@@ -154,11 +164,18 @@ def group(tmp_path):
 
         old = wait(leader)[0]
         wait(lambda: synced(old) and all(ready(i, "replica") for i in range(3) if i != old))
-        yield old, dsn, relays, link, leader, synced, ready, crash, patroni, pause_replication, resume_replication
+        yield SimpleNamespace(old=old, dsn=dsn, relays=relays, link=link, leader=leader,
+                              synced=synced, ready=ready, crash=crash, patroni=patroni,
+                              pause_replication=pause_replication, resume_replication=resume_replication,
+                              relay=relay, db=db, bridges=bridges, peer_links=peer_links,
+                              clients=clients, http=http)
 
 
 def test_partition(group):
-    old, dsn, relays, link, leader, synced, ready, crash, patroni, pause_replication, resume_replication = group
+    old, dsn, relays, link = group.old, group.dsn, group.relays, group.link
+    leader, synced, ready = group.leader, group.synced, group.ready
+    crash, patroni = group.crash, group.patroni
+    pause_replication, resume_replication = group.pause_replication, group.resume_replication
     with closing(PostgresStore(dsn(range(3)), "north")) as store:
         store.claim_conversation("history", "alice")
         # Partition WAL transport only. Clients and the DCS can still reach the primary.
@@ -231,3 +248,40 @@ def test_partition(group):
         wait(lambda: ready(recovered, "replica"))
         with psycopg.connect(dsn([recovered])) as conn:
             wait(lambda: conn.execute("SELECT count(*) FROM creditlife_north.messages").fetchone()[0] == 4)
+
+
+def test_sync_load(group, tmp_path):
+    import asyncio
+    from sync_workload import exercise
+    asyncio.run(exercise(group, tmp_path, stop, wait))
+
+@pytest.mark.parametrize("group", ["peer_partition"], indirect=True)
+def test_quorum_loss(group):
+    """Sever etcd peer links without cutting Patroni's client connections."""
+    with closing(PostgresStore(group.dsn(range(3)), "north")) as store:
+        store.claim_conversation("q", "qa")
+        store.append_message("q", "run", "user", "before")
+        for bridge in group.bridges:
+            stop(bridge)
+
+        def fenced():
+            try:
+                with psycopg.connect(group.dsn(range(3)), target_session_attrs="read-write", connect_timeout=2):
+                    return False
+            except psycopg.OperationalError:
+                return True
+
+        try:
+            wait(fenced, timeout=35)
+            assert all(group.http.get(f"http://{addr(p)}/version").is_success for p in group.clients)
+            with pytest.raises(StorageUnavailable):
+                store.append_message("q", "run", "user", "blocked")
+            assert fenced()
+        finally:
+            group.peer_links()
+        restored = wait(group.leader)[0]
+        wait(lambda: group.synced(restored))
+        wait(lambda: len(store.list_messages("q")) == 1)
+        store.append_message("q", "run", "assistant", "after")
+        assert [m["content"] for m in store.list_messages("q")] == ["before", "after"]
+        print("PEERS quorum restored, acknowledged writes reconciled", flush=True)

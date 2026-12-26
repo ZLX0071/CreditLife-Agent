@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional
 from anthropic import AsyncAnthropic
 
 from core.config import CRISIS_KEYWORDS, DEFAULT_MODEL
+from core.query_subject import subject_reply
 from core.llm_utils import extract_text_content
 
 logger = logging.getLogger(__name__)
@@ -33,9 +34,12 @@ def is_crisis(message: str) -> bool:
 
 
 def asks_for_handoff(message: str) -> bool:
-    text = re.sub(r"\s+", "", message)
-    text = re.sub(r"(?:不想|不要|不用|无需|别)(?:再|给我|帮我)?(?:转接?|找)?人工(?:客服)?", "", text)
-    return bool(re.search(r"转接?人工|人工客服|找人工|找活人|人工服务|^人工[！!。]*$", text))
+    text = re.sub(r"[\W_]+", "", message)
+    person = r"(?:(?:人工|真人)(?:客服|服务|坐席|专员)?|活人|(?:你们)?(?:经理|主管))"
+    request = r"(?:转接?|接通|接入|找|叫|联系|安排|登记|换|接)(?:一下|一?个|一?位|到|给我)?"
+    denied = r"(?:不想|不要|不用|无需|不需要|别)(?:再|给我|帮我)?"
+    text = re.sub(denied + "(?:" + request + ")?" + person, "", text)
+    return bool(re.search(request + person + r"|人工客服|人工服务|真人客服|^人工$", text))
 
 
 class IntentCategory(Enum):
@@ -204,6 +208,14 @@ class IntentRecognizer:
                 latency_ms=0.0, source_scores={"pattern": 1.0},
             )
 
+        if subject_reply(message, history, offline=self.offline):
+            local = self._pattern_recognize(message)
+            category = local["intent"]
+            return IntentResult(
+                intent=category, confidence=local["confidence"], intent_group=self._intent_group(category),
+                urgency=self._urgency(message, category), entities={}, reasoning="先处理查询主体",
+                latency_ms=0.0, source_scores={"pattern": 1.0},
+            )
         key = self._cache_key(message, history)
         if key in self._cache:
             self.cache_hits += 1
@@ -357,7 +369,7 @@ class IntentRecognizer:
         if code:
             return {"intent": IntentCategory.TECHNICAL_LOGIN if code.group(1) == "401" else IntentCategory.TECHNICAL_CRASH, "confidence": 0.6}
         generic_patterns = {
-            IntentCategory.ESCALATION: ["经理", "supervisor",
+            IntentCategory.ESCALATION: ["supervisor",
                                         "轻生", "跳楼", "不想活", "自残", "自杀", "逼死", "12378", "银保监"],
             IntentCategory.COMPLAINT:  ["太差", "糟糕", "horrible", "等了很久",
                                         "投诉", "催收", "骚扰", "打给我家里"],

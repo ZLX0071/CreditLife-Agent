@@ -29,6 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from pydantic import BaseModel, Field
 
+from api import desk
 from core.config import DEFAULT_MODEL
 from core.intent_recognizer import is_crisis as detect_crisis
 from fastapi.staticfiles import StaticFiles
@@ -121,6 +122,26 @@ async def lifespan(app: FastAPI):
         finally:
             state.tenants.clear()
             state.local = state.offline = False
+
+
+class ClaimPacer:
+    """Per-tenant reservations made on the ASGI event loop before borrowing a worker."""
+
+    def __init__(self, rate):
+        if not 0 <= rate <= 100000:
+            raise ValueError("CREDITLIFE_CLAIM_RPS must be 0..100000")
+        self.interval = 1 / rate if rate else 0
+        self.next_slot = 0.0
+
+    def reserve(self, now):
+        # No await between reading and updating the reservation. A pause in
+        # traffic doesn't accumulate a burst allowance.
+        wait = max(0.0, self.next_slot - now)
+        if wait > .5:
+            raise HTTPException(503, "领取队列繁忙，本次未提交，请刷新工单",
+                                headers={"Retry-After": "1"})
+        self.next_slot = now + wait + self.interval
+        return wait
 
 
 def storage_endpoint(handler):
@@ -306,7 +327,9 @@ async def tenant_services(app, tenant, stack):
         baseline_path=None if local else str(baseline),
     )
 
-    yield SimpleNamespace(runtime=_runtime, memory=_memory, orchestrator=_orchestrator,
+    claim_pacer = ClaimPacer(int(os.getenv("CREDITLIFE_CLAIM_RPS", "0")))
+    yield SimpleNamespace(runtime=_runtime, memory=_memory, orchestrator=_orchestrator, kb=kb,
+                          claim_pacer=claim_pacer,
                           monitor=_monitor, evaluator=_evaluator, tool_manager=_tool_manager,
                           skill_manager=_skill_manager)
 
@@ -323,6 +346,7 @@ app.state.offline = app.state.local = False
 
 app.state.sessions = None
 app.state.tenants = {}
+app.include_router(desk.router)
 app.post("/auth/login", tags=["Identity"])(login)
 app.post("/auth/logout", tags=["Identity"])(logout)
 
@@ -401,6 +425,8 @@ class ChatRequest(BaseModel):
 
 
 class ChatResponse(BaseModel):
+    sources: List[Dict[str, Any]] = Field(default_factory=list)
+    service_topic: str = ""
     conv_id:     str
     run_id:      str = ""
     request_id:  str = ""
@@ -604,6 +630,24 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
         # 3. 执行
         result = await _orchestrator.run(orch_req)
 
+        if (request is not None and request.app.state.offline and who.role == "customer"
+                and not result.escalated and not getattr(result, "guarded", False)
+                and desk.duplicate(req.message)):
+            doc = await run_in_threadpool(desk.current, _runtime)
+            result.response = (desk.FACT + "。" + doc["text"] if doc else "当前缺少有效依据，请转人工核实。")
+
+            result.service_topic = ""
+            result.tools_used = ["desk_policy"]
+            result.tool_traces = [dict(tool_name="desk_policy", success=True, result_success=bool(doc),
+                                       source=doc["title"] if doc else "", evidence=doc)]
+            result.routing_reason = "模拟交易核查 · 租户规则"
+        sources = []
+        if request is not None and request.app.state.offline:
+            sources = [t["evidence"] for t in result.tool_traces
+                       if t.get("result_success") and t.get("evidence")]
+        topic = getattr(result, "service_topic", "")
+        alert = who and who.role == "customer" and topic in ("fraud", "overdue")
+
         def commit_turn():
             nonlocal ticket_id
             with _runtime.atomic():
@@ -635,8 +679,8 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
                         run_id=run_id,
                         conv_id=conv_id,
                         user_id=req.user_id,
-                        kind="crisis" if is_crisis else "handoff",
-                        summary=_handoff_summary(
+                        kind="crisis" if is_crisis else "service" if alert else "handoff",
+                        summary=desk.GUIDES[topic]["label"] + " · 对话升级" if alert else _handoff_summary(
                             _runtime.list_runs(conv_id, limit=8), is_crisis,
                             bool(intent_result.intent and intent_result.intent.value == "human_handoff"),
                         ),
@@ -648,8 +692,10 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
                             "tools_used": result.tools_used,
                             "request_id": result.request_id,
                         },
-                        priority=priority,
+                        priority=1 if topic == "fraud" else priority,
                     )
+                    if alert:
+                        desk.register_alert(_runtime, who, ticket_id, conv_id, run_id, topic, req.message)
                     _runtime.append_event(run_id, "handoff.created", {"ticket_id": ticket_id})
 
                 # 6. 条件终态更新：重复回调不会重复终结
@@ -694,6 +740,7 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
                 logger.warning("工作记忆暂不可用，已保留提交的会话记录")
 
         return ChatResponse(
+            sources=sources, service_topic=topic,
             conv_id=conv_id,
             run_id=run_id,
             request_id=result.request_id,
@@ -711,7 +758,7 @@ async def chat(req: ChatRequest, request: HTTPRequest = None):
             ticket_id=ticket_id,
             revision_applied=None if who and who.role == "customer" else revision_applied,
             latency_ms=round(result.latency_ms, 1),
-            knowledge_used="search_knowledge_base" in result.tools_used,
+            knowledge_used=bool(sources) or "search_knowledge_base" in result.tools_used,
             entities=intent_result.entities,
             intent_confidence=round(intent_result.confidence, 4),
             intent_source_scores=intent_result.source_scores,
@@ -915,8 +962,7 @@ def get_handoff(ticket_id: str, request: HTTPRequest = None):
 
 
 @app.post("/handoffs/{ticket_id}/resolve", tags=["Handoff"], dependencies=_STAFF)
-@storage_endpoint
-def resolve_handoff(ticket_id: str, body: HandoffResolveInput, request: HTTPRequest = None):
+async def resolve_handoff(ticket_id: str, body: HandoffResolveInput, request: HTTPRequest = None):
     """人工裁决升级工单（人工确认门）。
 
     裁决串行在 pending 状态上：并发或重复提交只有一个生效，其余返回 409，
@@ -934,6 +980,18 @@ def resolve_handoff(ticket_id: str, body: HandoffResolveInput, request: HTTPRequ
         raise HTTPException(403, "没有此工单操作权限")
     if request is not None and body.version is None:
         raise HTTPException(428, "请先读取最新工单版本")
+    pacer = getattr(scope, "claim_pacer", None)
+    if body.decision == "claim" and pacer and pacer.interval:
+        delay = pacer.reserve(asyncio.get_running_loop().time())
+        if delay:
+            await asyncio.sleep(delay)
+    return await run_in_threadpool(_resolve_ticket, _runtime, ticket_id, body, request)
+
+
+def _resolve_ticket(_runtime, ticket_id, body, request):
+    if request is not None and body.decision == "accept" and "history" not in require_agent(request).permissions:
+        if (_runtime.get_handoff(ticket_id) or {}).get("kind") in ("dispute", "service"):
+            raise HTTPException(403, "接管交易核查需有查看历史权限")
     resolved = _runtime.resolve_handoff(
         ticket_id,
         body.decision,
@@ -1146,7 +1204,8 @@ async def run_eval(body: Optional[EvalRunInput] = None, request: HTTPRequest = N
 
     if app.state.local and body and body.save_baseline:
         raise HTTPException(400, "模拟评测不能覆盖正式基线")
-    if app.state.offline and (body is None or (body.intent_cases is None and body.dialog_cases is None)):
+    builtin = app.state.offline and (body is None or (body.intent_cases is None and body.dialog_cases is None))
+    if builtin:
         dataset = pathlib.Path(_ROOT) / "data/eval/creditlife_eval_cases.json"
         body = EvalRunInput.model_validate_json(dataset.read_text(encoding="utf-8"))
     if body and body.intent_cases is not None:
@@ -1174,7 +1233,14 @@ async def run_eval(body: Optional[EvalRunInput] = None, request: HTTPRequest = N
         dialog_cases=dialog_cases,
         save_baseline=bool(body.save_baseline) if body else False,
     )
+    extra = {}
+    if builtin:
+        from evaluation.service_accuracy import evaluate_services
+        from evaluation.conversations import replay
+        extra["conversations"] = await replay(scope.orchestrator)
+        extra["business"] = await evaluate_services(scope.orchestrator, scope.kb)
     return {
+        **extra,
         "pass_rate":       report.pass_rate,
         "total":           report.total,
         "passed":          report.passed,

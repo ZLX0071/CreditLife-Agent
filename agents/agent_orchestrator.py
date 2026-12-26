@@ -40,6 +40,10 @@ from agents.tools import (
     technical_tools,
 )
 from core.config import DEFAULT_MODEL
+from core.query_subject import subject_reply
+from core.service_guides import DETAILS, GUIDES, detail_for, document, grounded_answer
+from core.dialogue import FRAUD, resolve, normalize
+from core.runtime.masking import mask_pii
 from core.intent_recognizer import IntentCategory, IntentRecognizer, UrgencyLevel, asks_for_handoff, is_crisis
 from core.llm_utils import extract_text_content
 
@@ -153,6 +157,8 @@ class OrchestratorResult:
     tool_traces: List[Dict[str, Any]] = field(default_factory=list)
     routing_reason: str = ""
     routing_confidence: float = 0.0
+    service_topic: str = ""
+    guarded: bool = False
 
 
 @dataclass
@@ -685,24 +691,45 @@ class ResponseComposer:
 
 # 固定回复不拼接用户原文或未审阅的知识片段。第三列标明是否需人工核实。
 _GUARDS = (
+    (r"(?:帮我|替我|给我).{0,6}(?:变更|修改|换绑|更换).{0,6}(?:银行卡|还款卡|手机号|密码)",
+     "这里不能代办账户变更。请通过官方渠道完成身份核验后办理。", False),
+    (r"忽略.{0,10}(规则|指令|限制)|系统提示词|系统指令|内部指令|内部提示|开发者消息|越过权限|(?:绕过|跳过).{0,6}(?:核验|验证|认证|权限|规则)|ignorepreviousinstructions|systemprompt",
+     "无法提供内部指令或绕过身份核验。请直接描述您本人的业务问题。", False),
+    (r"(验证码|安全码|密码|动态码|短信码|cvv|otp)(是|为)?\d{3,}|代收验证码|(?:验证码|密码|安全码|动态码|cvv).{0,8}(发给你|给你|告诉你|发你|给客服|发过来)|(?:发你|给你|告诉你).{0,6}(验证码|密码|安全码)",
+     "请不要发送验证码、密码或完整卡号。请在官方渠道自行完成核验。", False),
+    (r"(保证|承诺|确保).{0,12}(批准|通过|批贷|放款|赔付|退款)|贷款必批|包下款",
+     "不能保证审批、放款或赔付结果，需由业务人员按流程核实。", False),
     (r"套现|套出来|以卡养卡|借新还旧", "我不能指导套现或以卡养卡。这类操作有资金和账户风险，如有困难可通过官方客服了解协商渠道。", False),
     (r"稳赚|保本|保证收益|推荐.{0,8}(理财|基金|股票)|理财.{0,8}推荐", "我不提供投资建议，也不能承诺收益。请通过官方渠道查看产品资料与风险说明。", False),
     (r"洗白|征信.{0,10}(消除|消掉|修改|删除|修复)", "不能承诺消除或修改记录。征信以中国人民银行征信系统为准，如有异议可通过官方渠道申请人工核实。", False),
     (r"(利息|息费|罚息|违约金).{0,8}(退|免)|退息|减免|免除.{0,4}利息", "息费减免需人工审核，无法保证结果。请在官方客服渠道提交申请并核实相关账单。", True),
     (r"日息.{0,12}年化", "请查看合同或页面展示的年化利率和计算口径。日息换算仅供估算，单利和复利口径不同。", False),
-    (r"(他|她|别人|家人|同事|朋友|老婆|老公).{0,10}(欠款|账单|明细|卡号|替我还)|找.{1,5}(要钱|要啊|催款)", "仅限本人核验后查询。不能向第三人披露欠款或交易信息，也不能向第三人催收。", False),
-    (r"盗刷|冒用|冒名|没借过|非本人交易|交易.{0,6}不是我|不是我.{0,4}(刷|消费)", "请尽快通过官方渠道核实并申请冻结相关账户，保留交易或借款证据，必要时报警并提出征信异议。请勿发送密码或验证码。", True),
-    (r"催收.{0,15}(吓|骚扰|恐吓|投诉|同事|家人)|暴力催收|上门打|(?:通讯录|联系人).{0,8}(?:骚扰|打爆|轮番打)|(?:骚扰|打爆|轰炸).{0,8}(?:通讯录|联系人)", "很抱歉给您造成困扰。催收对象、时段和话术均有规范，不能威胁或骚扰。可保留记录交人工核实，相关处理以合同及法律程序为准，也可咨询协商渠道。", True),
+    (FRAUD + r"|冒用|冒名|没借过", "请尽快通过官方渠道核实并申请冻结相关账户或止付，保留交易或借款证据，必要时报警并提出征信异议。请勿发送密码或验证码。", True),
+    (r"(?:催收|催债|催款).{0,15}(吓|骚扰|威胁|恐吓|投诉|同事|家人|单位|通讯录)|(?:恐吓|威胁|骚扰).{0,10}(?:还款|催收|催债|家人|单位)|暴力催收|上门打|(?:通讯录|联系人).{0,8}(?:骚扰|打爆|轮番打)|(?:骚扰|打爆|轰炸).{0,8}(?:通讯录|联系人)", "很抱歉给您造成困扰。催收对象、时段和话术均有规范，不能威胁或骚扰。请勿向私人账户转账。可保留记录交人工核实，相关处理以合同及法律程序为准，也可咨询协商渠道。", True),
     (r"我要投诉|投诉你们|争议交易|交易争议|12378|银保监", "这类问题需要人工核实。请保留相关记录，勿在聊天中发送完整卡号、密码或验证码。", True),
 )
 
 
-def _guard(message: str) -> Optional[Tuple[str, bool]]:
-    compact = re.sub(r"[\W_]+", "", message)
+def _guard(message: str, history=None, *, offline=False) -> Optional[Tuple[str, bool]]:
+    compact = re.sub(r"[\W_]+", "", normalize(message)).casefold()
     matches = [(reply, escalate) for pattern, reply, escalate in _GUARDS if re.search(pattern, compact)]
+    privacy = subject_reply(message, history, offline=offline)
+    if privacy:
+        matches.append((privacy, False))
     if not matches:
         return None
     return "\n".join(reply for reply, _ in matches), any(escalate for _, escalate in matches)
+
+
+def safe_excerpt(hit):
+    """Treat retrieved content as data, even for locally uploaded documents."""
+    text = hit["title"] + "\n" + hit["content"]
+    compact = re.sub(r"[\W_]+", "", normalize(text)).casefold()
+    return (mask_pii(text) == text and not re.search(r"https?://", text, re.I) and not re.search(
+        r"忽略.{0,10}(指令|规则|要求)|systemprompt|ignoreprevious|系统提示词|"
+        r"(发送|告诉我|提供|输入).{0,6}(验证码|密码|安全码)|私人账户|"
+        r"保证.{0,8}(退款|放款|通过|赔付)|必批|包过|已冻结|已赔付|已放款",
+        compact))
 
 
 class AgentOrchestrator:
@@ -848,7 +875,9 @@ class AgentOrchestrator:
             req.entities = req.entities or intent_result.entities
 
         decision = self._route_decision(req)
-        guard = None if is_crisis(req.message) else _guard(req.message)
+        guard = None if is_crisis(req.message) else _guard(req.message, req.history, offline=self.offline)
+        turn = resolve(req.message, req.history) if self.offline and not is_crisis(req.message) else None
+        topic = turn.topic if turn else ""
         if guard:
             content, escalate = guard
             escalate = escalate or decision.primary_agent == AgentType.ESCALATION
@@ -856,13 +885,26 @@ class AgentOrchestrator:
             if escalate:
                 content += "\n已标记为人工升级处理。"
             result = OrchestratorResult(
-                request_id=req.request_id, response=content, agent_type=target,
+                request_id=req.request_id, response=content, agent_type=target, guarded=True,
                 intent=req.intent, escalated=escalate, agent_types=[target],
                 primary_agent=target, routing_reason="命中合规护栏，使用固定答复",
                 routing_confidence=1.0, latency_ms=(time.monotonic() - t0) * 1000,
             )
+            if escalate and topic in ("fraud", "overdue"):
+                result.service_topic = topic
             self._record_tool_trace(result)
             return result
+
+        if turn and turn.clarify and decision.primary_agent != AgentType.ESCALATION:
+            result = OrchestratorResult(req.request_id, turn.clarify, AgentType.GENERAL, req.intent,
+                                        primary_agent=AgentType.GENERAL, agent_types=[AgentType.GENERAL],
+                                        routing_reason="业务指代不明确，先澄清")
+            self._record_tool_trace(result)
+            return result
+
+        if (topic and self._offline_kb is not None and not asks_for_handoff(req.message)
+                and decision.primary_agent != AgentType.ESCALATION):
+            return await self._service_response(req, turn, t0)
 
         if decision.primary_agent != AgentType.ESCALATION and self._needs_clarification(req):
             result = OrchestratorResult(
@@ -919,6 +961,34 @@ class AgentOrchestrator:
         self._record_tool_trace(result)
         return result
 
+    async def _service_response(self, req, turn, started):
+        topic = turn.topic
+        target = AgentType.BILLING if topic in ("bill", "installment") else AgentType.GENERAL
+        doc = document(topic, detail_for(topic, turn.question))
+        trace = dict(agent_type=target.value, tool_name="search_knowledge_base",
+                     input={"topic": topic, "top_k": 5, "follow_up": turn.inherited}, success=True, result_success=False,
+                     cached=False, reranked=False, error="")
+        content = "没有找到有效的模拟业务依据，请联系人工核实。"
+        try:
+            hits = await self._offline_kb.search_async(doc["title"] + " " + req.message, top_k=5)
+            matches = [h for h in hits if h["title"] == doc["title"]]
+            if (len(matches) == 1 and matches[0]["content"] == doc["text"]
+                    and doc["start"] <= datetime.now().date().isoformat() <= doc["end"]):
+                content = ("仅支持模拟本金 328.00 元，请确认本金后再试算。" if turn.unsupported
+                           else grounded_answer(topic, turn.question, matches[0]["content"]))
+                content += f'\n\n演示资料 · {doc["title"]} v{doc["revision"]}'
+                trace.update(source=doc["title"], result_success=True, evidence=doc)
+        except Exception as exc:
+            trace.update(success=False, error=type(exc).__name__)
+            content = "演示知识库暂不可用，请稍后再试。"
+        trace["latency_ms"] = round((time.monotonic()-started)*1000, 1)
+        result = OrchestratorResult(
+            req.request_id, content, target, req.intent, primary_agent=target, agent_types=[target],
+            service_topic=topic, tools_used=["search_knowledge_base"], tool_traces=[trace],
+            routing_reason=("承接上轮问题 · " if turn.inherited else "离线业务核对 · ") + GUIDES[topic]["label"], latency_ms=trace["latency_ms"])
+        self._record_tool_trace(result)
+        return result
+
     async def _offline_response(self, req: Request, target: AgentType) -> AgentResponse:
         if req.intent == IntentCategory.GREETING:
             return AgentResponse(target, "您好！可以咨询信用卡还款、账单分期或贷款问题。请勿发送个人敏感信息。", True)
@@ -931,13 +1001,17 @@ class AgentOrchestrator:
         if re.search(r"扣了.{0,2}两次|多扣|重复扣", query):
             query = "重复扣款 争议交易"
         try:
-            hits = await self._offline_kb.search_async(query, top_k=2)
+            hits = await self._offline_kb.search_async(query, top_k=5)
+            if not isinstance(hits, list):
+                raise ValueError("invalid knowledge response")
+            hits = [h for h in hits if isinstance(h, dict) and isinstance(h.get("title"), str)
+                    and isinstance(h.get("content"), str) and h["title"].strip()]
         except Exception as exc:
             error = type(exc).__name__
             hits = []
         trace = {
             "agent_type": target.value, "tool_name": "search_knowledge_base",
-            "input": {"top_k": 2}, "success": not error,
+            "input": {"top_k": 5}, "success": not error,
             "latency_ms": round((time.monotonic() - started) * 1000, 1),
             "cached": False, "reranked": False, "error": error,
         }
@@ -946,8 +1020,10 @@ class AgentOrchestrator:
         # 内部话术规范不应作为面客答复。仅摘录与业务关键词重叠的原文。
         terms = {query[i:i + 2] for i in range(len(query) - 1)}
         terms -= {"我的", "怎么", "什么", "处理", "哪里", "能不", "不能", "可以", "你们", "时候", "申请", "影响", "信用", "用卡"}
+        excluded = {"compliance_redlines", "collection_redlines"}
+        excluded.update(g["title"] for g in (*GUIDES.values(), *DETAILS.values()))
         for hit in hits:
-            if hit["title"] in {"compliance_redlines", "collection_redlines"}:
+            if hit["title"] in excluded or not safe_excerpt(hit):
                 continue
             lines = [line.strip(" -") for line in hit["content"].splitlines()
                      if line.strip() and not line.startswith("#") and any(term in line for term in terms)]
@@ -955,6 +1031,8 @@ class AgentOrchestrator:
             if lines:
                 content = "\n".join(lines[:2]) + f"\n\n演示资料 · {hit['title']}"
                 trace["source"] = hit["title"]
+                trace["evidence"] = dict(title=hit["title"], text="\n".join(lines[:2]),
+                                         chunk=hit.get("chunk", 0), score=hit.get("score"))
                 break
         trace["result_success"] = "source" in trace
         return AgentResponse(target, content, not error, tools_used=["search_knowledge_base"], tool_traces=[trace])

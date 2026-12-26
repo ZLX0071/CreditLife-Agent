@@ -4,6 +4,7 @@ import json
 import os
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from fastapi import HTTPException, Request
@@ -37,23 +38,35 @@ def identity_file():
 
 
 def load_accounts():
-    path = identity_file()
+    # Read on each check so replacement, corruption and revocation take
+    # effect immediately even for files with identical size and timestamp.
+    try:
+        content = identity_file().read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    return _validated_accounts(content).copy()
+
+
+@lru_cache(maxsize=1)
+def _validated_accounts(content):
     accounts, seen = {}, set()
-    if path.exists():
-        for key, record in json.loads(path.read_text(encoding="utf-8")).items():
-            name = record.get("name", key)
-            tenant = record.get("tenant", "default")
-            role = record["role"]
-            code_hash = record["digest"]
-            permissions = frozenset(record.get("permissions", ACTIONS if role != "customer" else ()))
-            if (not re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", name) or name == "service"
-                    or not re.fullmatch(r"[a-z][a-z0-9_-]{0,30}", tenant)
-                    or role not in ROLES or not re.fullmatch("[a-f0-9]{64}", code_hash)
-                    or not permissions <= ACTIONS or ("permissions" in record and role != "agent")
-                    or (tenant, name) in seen or code_hash in accounts):
-                raise ValueError("无效或重复的工作台身份")
-            seen.add((tenant, name))
-            accounts[code_hash] = Identity(name, role, tenant, permissions)
+    records = json.loads(content)
+    if not isinstance(records, dict):
+        raise ValueError("无效的工作台身份配置")
+    for key, record in records.items():
+        name = record.get("name", key)
+        tenant = record.get("tenant", "default")
+        role = record["role"]
+        code_hash = record["digest"]
+        permissions = frozenset(record.get("permissions", ACTIONS if role != "customer" else ()))
+        if (not re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", name) or name == "service"
+                or not re.fullmatch(r"[a-z][a-z0-9_-]{0,30}", tenant)
+                or role not in ROLES or not re.fullmatch("[a-f0-9]{64}", code_hash)
+                or not permissions <= ACTIONS or ("permissions" in record and role != "agent")
+                or (tenant, name) in seen or code_hash in accounts):
+            raise ValueError("无效或重复的工作台身份")
+        seen.add((tenant, name))
+        accounts[code_hash] = Identity(name, role, tenant, permissions)
     return accounts
 
 
@@ -62,10 +75,16 @@ def service_key():
 
 
 def bindings(accounts):
-    result = {who.binding(code): who for code, who in accounts.items()}
-    if service_key():
+    key = service_key()
+    return _binding_index(tuple(accounts.items()), digest(key) if key else None).copy()
+
+
+@lru_cache(maxsize=1)
+def _binding_index(entries, service_digest):
+    result = {who.binding(code): who for code, who in entries}
+    if service_digest:
         service = Identity("service", "admin")
-        result[service.binding(digest(service_key()))] = service
+        result[service.binding(service_digest)] = service
     return result
 
 

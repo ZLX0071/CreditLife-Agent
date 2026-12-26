@@ -40,7 +40,7 @@ async function collaboration(browser,width){
       assert.equal(await p.locator('#queue button,#queue input,#queue summary').count(),0)
     }
     if(name==='alice'){
-      assert.equal(await p.locator('nav button:visible').count(),1)
+      assert.equal(await p.locator('nav button:visible').count(),2)
       await p.fill('#compose textarea','转人工')
       await p.click('#compose button')
       await p.getByText(/已提交工单/).waitFor()
@@ -61,7 +61,7 @@ async function collaboration(browser,width){
   assert(await kim.locator('#queue input').isEditable()===false)
   await kim.screenshot({path:'.venv/conflict'+width+'.png',fullPage:true})
   await act(sam,'release')
-  await sam.locator('[data-action=claim]').waitFor()
+  await sam.getByText(/未领取 · 可领取/).waitFor()
   await kim.click('#updates')
   await act(kim,'revise')
   await kim.getByText('修订意见 · 坐席乙的草稿').waitFor()
@@ -174,7 +174,7 @@ async function run(){
       await click('#run')
       await p.locator('#report h3',{hasText:'58'}).waitFor()
       await check()
-      await click('nav button:last-child')
+      await click('nav button:nth-child(5)')
       await p.locator('#status h3').waitFor()
       await p.fill('#auditFilter input','admin')
       await p.selectOption('#auditFilter select','handoff.accepted')
@@ -193,7 +193,7 @@ async function run(){
     }
   }finally{await browser.close()}
 }
-async function isolated(){
+async function isolated(test=run){
   const dir=fs.mkdtempSync('.venv/console-')
   const path=dir+'/test.json'
   fs.writeFileSync(path,JSON.stringify(accounts))
@@ -207,10 +207,12 @@ async function isolated(){
       child.once('exit',()=>reject(Error('Failed to start dedicated offline server')))
       child.stderr.on('data',chunk=>{if(chunk.toString().includes('Uvicorn running on'))resolve()})
     })
-    await run()
+    await test()
   }finally{
     child.kill()
+    await new Promise(resolve=>child.once("close",resolve))
     fs.rmSync(dir,{recursive:true})
   }
 }
-isolated().catch(e=>{console.error(e);process.exitCode=1})
+module.exports={isolated,signIn,origin}
+if(require.main===module)isolated().catch(e=>{console.error(e);process.exitCode=1})

@@ -6,10 +6,11 @@
 <link rel="stylesheet" href="/console/style.css">
 <link rel="icon" href="data:,">
 <script defer src="/console/app.js"></script>
+<script defer src="/console/desk.js"></script>
 <body class="locked">
 <header>
 <strong><svg width="33" height="33" viewBox="0 0 40 40" fill="none" stroke-width="6"><path stroke="#51e2bd" d="M34 11H18a10 10 0 0 0 0 20h7"/><path stroke="white" d="M6 29h16a10 10 0 0 0 0-20h-7" transform="rotate(-45 20 20)"/></svg>CreditLife</strong>
-<nav><button aria-current="page">对话调试</button><button>人工工单</button><button>知识库</button><button>评测</button><button>运行状态</button></nav>
+<nav><button aria-current="page">对话调试</button><button>人工工单</button><button>知识库</button><button>评测</button><button>运行状态</button><button id="deskTab" hidden>业务办理</button></nav>
 <button id="settings" title="退出当前账号">连接中…</button>
 </header>
 <main>
@@ -79,6 +80,8 @@
 <div id="auditRows" aria-live="polite"></div>
 </article>
 <article id="status"></article></section>
+<section hidden id="desk"><div class="bar"><h1>业务办理</h1><button id="syncDesk">刷新记录</button></div>
+<div id="ledger" aria-live="polite"></div></section>
 </main>
 <dialog aria-labelledby="loginTitle">
 <form id="signin">

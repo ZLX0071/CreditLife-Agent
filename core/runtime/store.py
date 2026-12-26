@@ -41,6 +41,14 @@ _TICKET_DECISIONS = {
 }
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS desk_records (
+    record_key TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_desk_owner ON desk_records(owner);
+
 CREATE TABLE IF NOT EXISTS revoked_sessions(token_hash TEXT PRIMARY KEY, expires_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS local_docs(title TEXT PRIMARY KEY, content TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS conversations (
@@ -205,6 +213,39 @@ class RuntimeStore:
         return bool(self._conn.execute(
             "SELECT 1 FROM revoked_sessions WHERE token_hash=?", (token_hash,)
         ).fetchone())
+
+    def desk_records(self, prefix, owner=None):
+        clause = " AND owner=?" if owner else ""
+        args = (prefix + "%", owner) if owner else (prefix + "%",)
+        rows = self._conn.execute(
+            "SELECT * FROM desk_records WHERE record_key LIKE ?" + clause +
+            " ORDER BY record_key", args).fetchall()
+        return [dict(json.loads(row["payload"]), version=row["version"],
+                     owner=row["owner"], key=row["record_key"]) for row in rows]
+
+    def desk_assignments(self, tickets):
+        assignments = {}
+        for start in range(0, len(tickets), 200):
+            batch = tickets[start:start+200]
+            marks = ",".join("?" for _ in batch)
+            rows = self._conn.execute(
+                "SELECT ticket_id,status,resolver FROM handoff_tickets "
+                f"WHERE ticket_id IN ({marks})", tuple(batch)).fetchall()
+            assignments.update({r["ticket_id"]: dict(r) for r in rows})
+        return assignments
+
+    def save_desk(self, key, owner, version, data):
+        payload = json.dumps(data, ensure_ascii=False)
+        with self._tx() as db:
+            if version == 0:
+                result = db.execute(
+                    "INSERT INTO desk_records VALUES(?,?,1,?) ON CONFLICT(record_key) DO NOTHING",
+                    (key, owner, payload))
+            else:
+                result = db.execute(
+                    "UPDATE desk_records SET payload=?, version=version+1 "
+                    "WHERE record_key=? AND owner=? AND version=?", (payload, key, owner, version))
+            return result.rowcount == 1
 
     def load_docs(self):
         return [(r["title"], r["content"]) for r in self._conn.execute(

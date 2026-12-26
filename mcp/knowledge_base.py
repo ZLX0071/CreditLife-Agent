@@ -243,6 +243,28 @@ def _terms(text: str) -> set[str]:
     return terms - {"怎么", "如何", "什么", "可以", "请问", "办理", "我的", "是否", "演示"}
 
 
+# Query-only expansions. Preserve original terms and avoid adding aliases to uploaded bodies.
+_QUERY_ALIASES = (
+    (r"手头紧|还不起|周转不开", "还款困难 协商还款"),
+    (r"借.{0,5}钱.{0,10}(资料|材料|证明|准备)", "消费贷 收入证明 用途说明"),
+    (r"(这月|这个月|卡上|本期).{0,8}(欠多少|还多少|多少钱)", "本月 已入账 应还"),
+    (r"提前.{0,8}(还清|还完|结清)", "提前结清 剩余本金"),
+    (r"没刷过|被别人刷|没买过|不认识的消费", "盗刷 争议交易"),
+    (r"末笔|末期|尾款|最后一笔", "还款计划 尾差 最后一期"),
+    (r"(晚|迟|拖).{0,8}(记录|征信|报送)", "逾期记录 报送结果 宽限期"),
+    (r"(消费贷|贷款).{0,10}(结果|到哪|几时|进度)", "贷款进度 审批结果 到账时间"),
+)
+
+
+def query_terms(query):
+    compact = re.sub(r"[\W_]+", "", query)
+    terms = _terms(query)
+    for pattern, expansion in _QUERY_ALIASES:
+        if re.search(pattern, compact):
+            terms.update(_terms(expansion))
+    return terms
+
+
 class OfflineKnowledgeBase(KnowledgeBase):
     """Local index with optional per-tenant SQLite overrides shared by workers."""
 
@@ -295,7 +317,7 @@ class OfflineKnowledgeBase(KnowledgeBase):
         return sum(map(len, self._snapshot().values()))
 
     def search(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
-        terms = _terms(query)
+        terms = query_terms(query)
         if not terms or top_k <= 0:
             return []
         snapshot = list(self._snapshot().items())

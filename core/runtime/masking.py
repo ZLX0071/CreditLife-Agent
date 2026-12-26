@@ -38,7 +38,9 @@ def mask_pii(text: str) -> str:
     """对文本做脱敏；不包含 PII 时原样返回。"""
     if not text:
         return text
-    masked = _EMAIL.sub("***@***", text)
+    masked = re.sub(r"((?:验\s*证\s*码|动态码|短信码|密码|CVV2?|安全码|OTP)\s*(?:是|为|[：:=])?\s*)"
+                    r"[0-9０-９](?:[ \-\u200b]?[0-9０-９]){2,}", r"\1***", text, flags=re.I)
+    masked = _EMAIL.sub("***@***", masked)
     masked = _ID_CARD.sub(_keep(4, 4), masked)
     masked = _PHONE.sub(_keep(3, 4), masked)
     masked = _BANK_CARD.sub(_mask_card, masked)

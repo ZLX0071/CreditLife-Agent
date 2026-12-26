@@ -339,3 +339,19 @@ def test_cache_failure_after_commit(wired, monkeypatch):
     response = asyncio.run(api_main.chat(ChatRequest(message="账单")))
     assert wired.store.get_run(response.run_id)["status"] == "completed"
     assert "run.failed" not in [e["type"] for e in wired.store.list_events(response.run_id)]
+
+
+def test_claim_pacing_is_bounded_and_tenant_local():
+    north, south = api_main.ClaimPacer(4), api_main.ClaimPacer(4)
+    assert [north.reserve(1) for _ in range(3)] == [0, .25, .5]
+    with pytest.raises(HTTPException) as exc:
+        north.reserve(1)
+    assert exc.value.status_code == 503
+    assert exc.value.headers["Retry-After"] == "1"
+    assert south.reserve(1) == 0
+    assert north.reserve(10) == 0
+    assert north.reserve(10) == .25
+    disabled = api_main.ClaimPacer(0)
+    assert disabled.reserve(1) == disabled.reserve(1) == 0
+    with pytest.raises(ValueError):
+        api_main.ClaimPacer(-1)

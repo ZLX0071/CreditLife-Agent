@@ -93,7 +93,16 @@ $('#signin').onsubmit=async e=>{
     setTimeout(lock,expires_in*1000)
     $('#settings').textContent=(offline?'离线模拟':'在线')+' · '+name+'　退出'
     tabs.forEach((tab,i)=>tab.hidden=role!=='admin'&&i!==(role==='agent'?1:0))
+    tabs[5].hidden=!offline||role==='agent'&&!['accept','history'].every(p=>permissions.includes(p))
+    tabs[5].textContent=({customer:'业务办理',agent:'接管跟进',admin:'质检运营'})[role]
     if(role==='customer'){
+      tabs[0].textContent='客服对话'
+      if(offline){
+        const sample=$('#samples button')
+        sample.querySelector('span').firstChild.textContent='交易核查'
+        sample.querySelector('small').textContent='餐厅扣了两次 328 元'
+        sample.onclick=()=>{input.value='我昨天在一家餐厅消费了328元，为什么信用卡被扣了两次？';input.focus()}
+      }
       $('#chat').parentElement.classList.add('personal')
       $('#chat + aside').hidden=true
     }
@@ -115,7 +124,7 @@ tabs.forEach((tab,i)=>tab.onclick=()=>{
   tabs.forEach(t=>t.removeAttribute('aria-current'))
   tab.setAttribute('aria-current','page')
   pages.forEach((page,j)=>page.hidden=i!==j)
-  const action=[null,queue,stats,null,statusView][i]
+  const action=[null,queue,stats,null,statusView,loadDesk][i]
   if(action) action().catch(error)
 })
 for(let i=0;i<24;i++) $('#waves').insertAdjacentHTML('beforeend', '<path d="M42 90 Q'+(100+i*2)+' '+(75-i*5)+' 150 '+(45+i*3)+'"/>')
@@ -171,6 +180,7 @@ jump.onclick=latest
 stream.onscroll=()=>jump.hidden=atEnd()
 $('#reset').onclick=()=>{
   jump.hidden=true
+  deskConversation=''
   conversation=null
   stream.querySelectorAll('.bubble').forEach(el=>el.remove())
   $('#intro').hidden=false
@@ -189,15 +199,36 @@ bind('#compose',async()=>{
   if(offline===undefined) throw Error('请先连接服务')
   $('#intro').hidden=true
   $('#reset').disabled=input.readOnly=true
-  const mine=append(stream,'div',message,'bubble mine')
+  const displayed=message.replace(/((?:验\s*证\s*码|动态码|短信码|密码|CVV2?|安全码|OTP)\s*(?:是|为|[：:=])?\s*)[0-9０-９](?:[ \-\u200b]?[0-9０-９]){2,}/gi,'$1***')
+  const mine=append(stream,'div',displayed,'bubble mine')
   latest()
   try{
     const r=await api('/chat',{message,conv_id:conversation})
     conversation=r.conv_id
     const follow=atEnd()
-    const reply=append(stream,'div',r.response,'bubble')
+    const answer=r.sources?.length?r.response.replace(/\n\n演示资料 · [^\n]+$/,''):r.response
+    const reply=append(stream,'div',answer,'bubble')
+    for(const doc of r.sources||[]){
+      const cite=append(reply,'details','','citation')
+      cite.ontoggle=()=>{
+        if(!cite.open||pages[0].hidden)return
+        if(reply===stream.lastElementChild)latest()
+        else{
+          const bottom=cite.getBoundingClientRect().bottom-stream.getBoundingClientRect().bottom+70
+          if(bottom>0)stream.scrollTop+=Math.min(bottom,cite.getBoundingClientRect().top-stream.getBoundingClientRect().top)
+        }
+      }
+      append(cite,'summary','查看依据 · '+doc.title+(doc.revision?' v'+doc.revision:''))
+      append(cite,'p',doc.text)
+      append(cite,'small',doc.revision?doc.product+' · '+doc.start+' 至 '+doc.end+' · 模拟规则':
+        '本地知识库 · 片段 '+(doc.chunk+1)+' · 未标注有效期')
+    }
     if(r.ticket_id&&identity.role==='customer')append(reply,'small','已提交工单 · '+r.ticket_id)
     else if(r.ticket_id)append(reply,'button','查看工单 · '+r.ticket_id).onclick=()=>openTicket(r.ticket_id)
+    if(offline&&identity.role==='customer'){
+      if(r.service_topic)append(reply,'button',r.ticket_id?'跟进升级记录':'查看办理方案').onclick=()=>openDesk(r.service_topic,r.conv_id)
+      else if(r.tools_used.includes('desk_policy'))append(reply,'button','核对交易与申请').onclick=()=>openDesk('dispute',r.conv_id)
+    }
     if(r.revision_applied)append(reply,'small','已附坐席修订 · '+r.revision_applied.revision_note)
     if(identity.role==='admin')decision(r)
     input.value=''
@@ -254,7 +285,7 @@ function ticket(t,notice=''){
   const a=append(list,'article','')
   a.dataset.id=t.ticket_id
   a.dataset.version=t.version
-  const header=append(a,'h3',t.kind==='crisis'?'危机干预':'人工服务')
+  const header=append(a,'h3',t.kind==='crisis'?'危机干预':t.kind==='dispute'?'交易核查':t.kind==='service'?'业务办理':'人工服务')
   append(header,'span','P'+t.priority+' · '+statusNames[t.status],t.priority===1?'urgent':'')
   append(a,'small',t.ticket_id+' · '+new Date(t.created_at).toLocaleString('zh-CN',{hour12:false})+' · 版本 '+t.version)
   if(notice)append(a,'p',notice,'notice').setAttribute('role','alert')
@@ -293,6 +324,7 @@ function ticket(t,notice=''){
   if(mine)actions.push(['release','释放'])
   for(const [decision,label] of actions){
     if(!identity.permissions.includes(decision))continue
+    if(['dispute','service'].includes(t.kind)&&decision==='accept'&&!identity.permissions.includes('history'))continue
     const btn=append(a,'button',label)
     btn.dataset.action=decision
     btn.onclick=async()=>{
@@ -305,6 +337,7 @@ function ticket(t,notice=''){
         const lease=['claim','release'].includes(decision)
         await api('/handoffs/'+t.ticket_id+'/resolve',{decision,version:t.version,note:lease?'':note.value.trim()})
         if(!lease)drafts.delete(t.ticket_id)
+        if(['dispute','service'].includes(t.kind)&&decision==='accept'&&!tabs[5].hidden)tabs[5].click()
         await queue()
       }catch(e){
         if(e.status===409&&e.current&&a.isConnected){
@@ -406,6 +439,23 @@ bind('#run',async()=>{
     append(area,'p',intent.detail)
     for(const c of intent.metadata.cases.filter(c=>c.predicted!==c.expected))
       append(area,'p',c.message+' · 预期 '+c.expected+'，识别为 '+c.predicted)
+  }
+  if(r.conversations){
+    const v=r.conversations
+    append(area,'h2','连续对话核验 '+v.passed+' / '+v.total+' 轮')
+    append(area,'p','按场景、引用、事实、禁用信息和升级逐轮检查。')
+    for(const row of v.rows.filter(row=>row.failed.length))
+      details(area,row.path+' · 第 '+row.turn+' 轮 · '+row.failed.join('、'),row)
+    details(area,'查看分轮答复与依据',v.rows)
+  }
+  if(r.business){
+    const b=r.business
+    append(area,'h2','业务答复核验 '+b.passed+' / '+b.checks.length)
+    append(area,'p','原话检索 · 首位 '+b.top1+'/'+b.retrieval.length+' · 前三 '+b.top3+'/'+b.retrieval.length)
+    append(area,'p','分别核对场景、升级、引用、关键事实和禁用表述。固定样本不代表真实客户准确率。')
+    details(area,'查看原话检索排名',b.retrieval)
+    for(const c of b.checks.filter(c=>c.failed.length))details(area,'未通过 · '+c.question,c)
+    details(area,'查看业务样本与检查结果',b.checks)
   }
   const turns=r.results.filter(x=>x!==intent)
   append(area,'h3','对话通过 '+turns.filter(t=>t.passed).length+' / '+turns.length+' 轮')
