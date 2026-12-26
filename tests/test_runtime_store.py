@@ -223,3 +223,20 @@ def test_store_masks_message_and_event_content(store):
 
     assert "13812345678" not in store.list_messages("conv-1")[0]["content"]
     assert "13812345678" not in store.list_events("run-1")[0]["payload"]["content"]
+
+
+def test_claim_legacy_chat_from_runs_and_reject_mixed_history(store):
+    store.create_run("old", "prior", "a")
+    store.append_message("prior", "old", "user", "旧会话")
+    assert not store.claim_conversation("prior", "b")
+    assert store.claim_conversation("prior", "a")
+    store.create_run("one", "mixed", "a")
+    store.create_run("two", "mixed", "b")
+    assert not store.claim_conversation("mixed", "a")
+    assert not store.claim_conversation("mixed", "b")
+
+
+def test_ticket_draft_entity_is_masked(store):
+    tid = store.create_handoff(run_id="r", conv_id="c", user_id="u", kind="handoff", summary="待核实",
+                               draft={"entities": {"phone": ["13800000000", 13800000000]}})
+    assert store.get_handoff(tid)["draft"]["entities"]["phone"] == ["138****0000", "138****0000"]

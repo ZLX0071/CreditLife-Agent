@@ -610,18 +610,10 @@ class EscalationAgent(BaseAgent):
                     "reranked": False,
                     "error": str(ex),
                 })
-        summary_text = ""
-        if handoff_summary:
-            summary_text = (
-                f"交接摘要：升级原因={handoff_summary.get('reason', reason)}；"
-                f"意图={handoff_summary.get('intent', intent)}；"
-                f"紧急度={handoff_summary.get('urgency', urgency)}\n"
-            )
+        # Internal routing metadata belongs in the ticket, not the customer message.
         content = (
-            "我已将这个问题标记为人工升级处理。\n\n"
-            f"升级原因：{reason}\n"
-            + summary_text +
-            "请不要发送密码、短信验证码或完整支付凭证。"
+            "已记录人工升级请求，等待坐席接管。您可以继续补充问题。\n"
+            "请勿发送密码、短信验证码或完整支付凭证。"
         )
         ms = (time.monotonic() - t0) * 1000
         self.stats.success += 1

@@ -117,6 +117,22 @@ CREATE INDEX IF NOT EXISTS idx_audit_resource ON audit_logs(resource_type, resou
 """
 
 
+def _masked_json(payload: Dict[str, Any]) -> str:
+    # Mask before serialization so numeric identifiers cannot corrupt JSON syntax.
+    def clean(value):
+        if isinstance(value, dict):
+            return {mask_pii(str(key)): clean(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [clean(item) for item in value]
+        if isinstance(value, str):
+            return mask_pii(value)
+        if isinstance(value, int) and mask_pii(str(value)) != str(value):
+            return mask_pii(str(value))
+        return value
+
+    return json.dumps(clean(payload), ensure_ascii=False)
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
@@ -153,6 +169,28 @@ class RuntimeStore:
 
     # ── 会话与消息 ────────────────────────────────────────────────────────────
 
+    def claim_conversation(self, conv_id: str, user_id: str) -> bool:
+        """Bind before loading any context. Legacy rows used an empty owner."""
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT user_id FROM conversations WHERE conv_id = ?", (conv_id,)
+            ).fetchone()
+            if row and row["user_id"]:
+                return row["user_id"] == user_id
+            # Refuse ambiguous historical conversations rather than exposing mixed history.
+            if conn.execute(
+                "SELECT 1 FROM runs WHERE conv_id = ? AND user_id != ? LIMIT 1",
+                (conv_id, user_id),
+            ).fetchone():
+                return False
+            now = _now()
+            conn.execute(
+                "INSERT INTO conversations(conv_id,user_id,created_at,updated_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(conv_id) DO UPDATE SET user_id=excluded.user_id",
+                (conv_id, user_id, now, now),
+            )
+            return True
+
     def append_message(self, conv_id: str, run_id: str, role: str, content: str) -> None:
         now = _now()
         with self._tx() as conn:
@@ -167,11 +205,11 @@ class RuntimeStore:
                 (conv_id, run_id, role, mask_pii(content), now),
             )
 
-    def list_messages(self, conv_id: str, limit: int = 100) -> List[Dict[str, Any]]:
+    def list_messages(self, conv_id: str, limit: int = 100, before_id: Optional[int] = None) -> List[Dict[str, Any]]:
         rows = self._conn.execute(
             "SELECT id, conv_id, run_id, role, content, created_at FROM messages "
-            "WHERE conv_id = ? ORDER BY id DESC LIMIT ?",
-            (conv_id, max(1, min(limit, 500))),
+            "WHERE conv_id = ? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?",
+            (conv_id, before_id, before_id, max(1, min(limit, 500))),
         ).fetchall()
         return [dict(row) for row in reversed(rows)]
 
@@ -230,7 +268,7 @@ class RuntimeStore:
 
     def list_runs(self, conv_id: str, limit: int = 50) -> List[Dict[str, Any]]:
         rows = self._conn.execute(
-            "SELECT * FROM runs WHERE conv_id = ? ORDER BY created_at DESC LIMIT ?",
+            "SELECT * FROM runs WHERE conv_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
             (conv_id, max(1, min(limit, 200))),
         ).fetchall()
         return [dict(row) for row in rows]
@@ -284,7 +322,7 @@ class RuntimeStore:
         with self._tx() as conn:
             cursor = conn.execute(
                 "INSERT INTO run_events(run_id, type, payload, created_at) VALUES(?,?,?,?)",
-                (run_id, event_type, mask_pii(json.dumps(payload, ensure_ascii=False)), _now()),
+                (run_id, event_type, _masked_json(payload), _now()),
             )
             return int(cursor.lastrowid)
 
@@ -402,7 +440,7 @@ class RuntimeStore:
                 "INSERT INTO handoff_tickets(ticket_id, run_id, conv_id, user_id, kind, priority, "
                 "summary, draft, status, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (ticket_id, run_id, conv_id, user_id, kind, priority,
-                 mask_pii(summary), json.dumps(draft or {}, ensure_ascii=False), HANDOFF_PENDING, now),
+                 mask_pii(summary), _masked_json(draft or {}), HANDOFF_PENDING, now),
             )
             conn.execute(
                 "INSERT INTO audit_logs(ts, user_id, conv_id, run_id, action, resource_type, resource_id, details) "
@@ -422,17 +460,23 @@ class RuntimeStore:
         ticket["draft"] = json.loads(ticket["draft"])
         return ticket
 
-    def list_handoffs(self, status: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
+    def list_handoffs(
+        self, status: Optional[str] = None, limit: int = 50, *, q: str = "", offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        clauses, args = [], []
         if status:
-            rows = self._conn.execute(
-                "SELECT * FROM handoff_tickets WHERE status = ? ORDER BY priority, created_at LIMIT ?",
-                (status, max(1, min(limit, 200))),
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                "SELECT * FROM handoff_tickets ORDER BY priority, created_at LIMIT ?",
-                (max(1, min(limit, 200)),),
-            ).fetchall()
+            clauses.append("status = ?")
+            args.append(status)
+        if q.strip():
+            clauses.append("(instr(lower(ticket_id), ?) OR instr(lower(summary), ?) "
+                           "OR instr(lower(revision_note), ?))")
+            args.extend([q.strip().lower()] * 3)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        rows = self._conn.execute(
+            "SELECT * FROM handoff_tickets" + where +
+            " ORDER BY priority, created_at, rowid LIMIT ? OFFSET ?",
+            (*args, max(1, min(limit, 200)), max(0, offset)),
+        ).fetchall()
         tickets = []
         for row in rows:
             ticket = dict(row)
@@ -504,7 +548,7 @@ class RuntimeStore:
                 "INSERT INTO audit_logs(ts, user_id, conv_id, run_id, action, resource_type, resource_id, details) "
                 "VALUES(?,?,?,?,?,?,?,?)",
                 (_now(), user_id, conv_id, run_id, action, resource_type, resource_id,
-                 mask_pii(json.dumps(details or {}, ensure_ascii=False))),
+                 _masked_json(details or {})),
             )
 
     def list_audit(

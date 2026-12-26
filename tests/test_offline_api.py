@@ -107,3 +107,49 @@ def test_local_host_boundary(demo):
     assert demo.get("/health", headers={"Host": "unrelated.example"}).status_code == 403
     assert demo.get("/health", headers={"Host": "127.0.0.1:8000"}).status_code == 200
     assert demo.post("/chat", headers={"Origin": "null"}, json={"message":"你好"}).status_code == 403
+
+
+def test_conversation_owner_and_revision_isolation(demo):
+    a = demo.post("/chat", json={"user_id": "alice", "message": "转人工"}).json()
+    path = "/handoffs/" + a["ticket_id"] + "/resolve"
+    assert demo.post(path, json={"decision": "revise", "note": "仅供甲核实"}).is_success
+    turn = {"conv_id": a["conv_id"], "message": "你好"}
+    blocked = demo.post("/chat", json={**turn, "user_id": "bob"})
+    assert blocked.status_code == 403 and "仅供甲" not in blocked.text
+    history = demo.get(f"/conversations/{a['conv_id']}/messages").json()
+    assert len(history["messages"]) == 2
+    fresh = demo.post("/chat", json={"user_id": "alice", "message": "你好"}).json()
+    assert not fresh["revision_applied"]
+    resumed = demo.post("/chat", json={**turn, "user_id": "alice"}).json()
+    assert resumed["revision_applied"]["revision_note"] == "仅供甲核实"
+
+
+def test_ticket_search_before_limit_and_history_cursor(demo):
+    first = demo.post("/chat", json={"message": "转人工"}).json()
+    second = demo.post("/chat", json={"message": "转人工"}).json()
+    tid = second["ticket_id"]
+    path = f"/handoffs/{tid}/resolve"
+    assert demo.post(path, json={"decision": "revise", "note": "  "}).status_code == 422
+    demo.post(path, json={"decision": "revise", "note": "蓝鲸 13800000000"})
+    hits = demo.get("/handoffs", params={"q": "蓝鲸", "limit": 1}).json()["items"]
+    assert [i["ticket_id"] for i in hits] == [tid]
+    assert "13800000000" not in str(hits)
+    assert demo.get("/handoffs", params={"q": "%"}).json()["items"] == []
+    assert demo.get("/handoffs?limit=1&offset=1").json()["items"][0]["ticket_id"] == tid
+    assert demo.post(path, json={"decision": "accept"}).is_success
+    assert demo.get("/handoffs?status=accepted&q=" + tid).json()["items"][0]["ticket_id"] == tid
+    url = f"/conversations/{first['conv_id']}/messages"
+    assert demo.get(url, params={"before_id": 2**64}).status_code == 422
+    assert demo.get("/handoffs?offset=-1").status_code == 422
+    last = demo.get(url + "?limit=1").json()["messages"][0]
+    earlier = demo.get(url, params={"before_id": last["id"]}).json()["messages"]
+    assert [m["role"] for m in earlier] == ["user"]
+
+
+def test_handoff_topics_are_scoped_to_current_chat(demo):
+    first = demo.post("/chat", json={"message": "信用卡分期手续费怎么算？"}).json()
+    follow = demo.post("/chat", json={"message": "我要转人工", "conv_id": first["conv_id"]}).json()
+    assert "human_handoff" not in follow["response"]
+    demo.post("/chat", json={"message": "我要转人工"})
+    matches = demo.get("/handoffs", params={"q": "账单与还款"}).json()["items"]
+    assert [m["ticket_id"] for m in matches] == [follow["ticket_id"]]

@@ -54,3 +54,23 @@ Python 3.11，使用 requirements-offline.txt。重现实测时，在仓库根�
 使用 requirements-offline.txt 安装依赖。设置 CREDITLIFE_LOCAL=1、CREDITLIFE_OFFLINE=0、ANTHROPIC_MODEL=deepseek-v4.1-flash，并从环境注入支持 Anthropic Messages 的 ANTHROPIC_BASE_URL 与 ANTHROPIC_API_KEY。另设独立随机的 CREDITLIFE_API_KEY 保护本机接口，在工作台设置中只输入本地访问令牌。启动命令为 `.venv/bin/python -m uvicorn api.main:app --host 127.0.0.1 --port 18762`。
 
 联调时不连接 Redis、Chroma，使用内存会话、示例知识库。重启即清空。问题、对话上下文及检索结果可能发往网关，请只用虚构内容。在线评测另计调用量。完全断网测试仍设 CREDITLIFE_OFFLINE=1。新增模式的鉴权、健康检查和知识检索已在模拟环境复核，合计 62 项测试通过。
+
+## 第二轮 · 长对话与人工工单
+
+本轮从 a691e65 开始，单助手本机复核，全部使用模拟数据。保留既有网关、同源及 Host 检查。本轮验收使用独立端口 18769。
+
+- 复现用户 B 复用 A 的会话号可收到 A 的修订意见。现在读取历史和修订之前检查会话归属，异主请求返回 403，不追加消息。旧库按运行记录确定归属，混合用户记录拒绝续聊。新建工作台会话时同时更换模拟用户。
+- 长对话支持返回最新消息、从每条转接回复打开准确工单。按编号、摘要或修订内容检索，支持状态筛选和分页。摘要使用本会话最近八次运行中至多三类业务主题，未将客户原文放入摘要。展开后每次读取 20 条脱敏消息，标记对应轮次。空白修订返回 422，已处理工单只读。
+- 基线 65 项，最终 70 项测试通过。Python 编译、JS 语法、差异检查通过。94 条数据结构校验通过，离线意图 54/54，基础规则 58/58 轮。仍有一条 Starlette / AnyIO 弃用警告。
+- Chrome 390×900 与 1440×900 实测 12 轮对话，24 条消息跨页回看、模拟手机号脱敏、返回最新、工单直达、筛选重置、关闭误报、空修订、有效修订、接管及新会话隔离均通过。另用 12 张待处理工单验证首屏 10 张、直接检索第 12 张、加载更多后顺序正确且无重复。
+- 复测时使用空白离线进程。运行浏览器测试会添加模拟工单和知识文档，结束后重启可清空。
+
+```bash
+CREDITLIFE_OFFLINE=1 .venv/bin/python -m uvicorn api.main:app --host 127.0.0.1 --port 18769 --no-access-log
+# 另开终端
+CONSOLE_PORT=18769 NODE_PATH=$HOME/.local/share/codex-kit/node_modules node scripts/console_smoke.cjs
+.venv/bin/python -m pytest -q
+.venv/bin/python -m scripts.eval_offline
+```
+
+**边界** 归属校验使用请求声明的 user_id，不能代替可信登录身份。共享坐席仍能查看工作队列与脱敏历史。未验证生产租户权限、真实模型、外部存储、真实转接或多坐席并发翻页。未部署或推送。

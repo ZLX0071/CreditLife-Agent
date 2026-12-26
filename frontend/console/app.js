@@ -4,7 +4,7 @@ const tabs = [...document.querySelectorAll('nav button')]
 const pages = [...document.querySelectorAll('section')]
 const json = value => JSON.stringify(value,null,2)
 const pct = n => Math.round(n*1000)/10 + '%'
-let key='', conversation=null, timer, offline, runId
+let key='', conversation=null, timer, offline, runId, customer=crypto.randomUUID()
 function append(parent,tag,text,cls=''){
   const item=document.createElement(tag)
   item.className=cls
@@ -95,9 +95,10 @@ function decision(r){
   })
   if(r){
     append(panel,'small','本轮耗时 '+r.latency_ms+' ms')
-    if(r.ticket_id) append(panel,'button','查看工单').onclick=()=>tabs[1].click()
+    if(r.ticket_id) append(panel,'button','查看工单').onclick=()=>openTicket(r.ticket_id)
     details(panel,'路由依据',{原因:r.routing_reason,来源:r.intent_source_scores,工具:r.tools_used,运行编号:r.run_id})
   }
+  $('aside>details pre').textContent=''
   runId=r?.run_id
   $('aside>details').hidden=!r
   $('aside>details').open=false
@@ -110,9 +111,19 @@ $('aside>details').ontoggle=async e=>{
   try{
     const data=await api('/runs/'+id+'/events')
     if(id===runId) pre.textContent=json(data.events)
-  }catch(e){pre.textContent=e.message}
+  }catch(e){if(id===runId)pre.textContent=e.message}
 }
+const jump=$('#jump button')
+const atEnd=()=>stream.scrollHeight-stream.scrollTop-stream.clientHeight<48
+function latest(){
+  stream.scrollTop=stream.scrollHeight
+  jump.hidden=true
+}
+jump.onclick=latest
+stream.onscroll=()=>jump.hidden=atEnd()
 $('#reset').onclick=()=>{
+  customer=crypto.randomUUID()
+  jump.hidden=true
   conversation=null
   stream.querySelectorAll('.bubble').forEach(el=>el.remove())
   $('#intro').hidden=false
@@ -132,57 +143,112 @@ bind('#compose',async()=>{
   $('#intro').hidden=true
   $('#reset').disabled=input.readOnly=true
   const mine=append(stream,'div',message,'bubble mine')
-  stream.scrollTop=stream.scrollHeight
+  latest()
   try{
-    const r=await api('/chat',{message,conv_id:conversation,user_id:'console-demo'})
+    const r=await api('/chat',{message,conv_id:conversation,user_id:customer})
     conversation=r.conv_id
-    append(stream,'div',r.response,'bubble')
+    const follow=atEnd()
+    const reply=append(stream,'div',r.response,'bubble')
+    if(r.ticket_id)append(reply,'button','查看工单 · '+r.ticket_id).onclick=()=>openTicket(r.ticket_id)
+    if(r.revision_applied)append(reply,'small','已附坐席修订 · '+r.revision_applied.revision_note)
     decision(r)
     input.value=''
-    stream.scrollTop=stream.scrollHeight
+    if(follow)latest()
+    else jump.hidden=false
   }catch(e){
     mine.remove()
     $('#intro').hidden=!!conversation
     throw e
-  }finally{$('#reset').disabled=input.readOnly=false;input.focus()}
+  }finally{$('#reset').disabled=input.readOnly=false;if(!pages[0].hidden)input.focus({preventScroll:true})}
 })
-async function queue(){
-  const q=$('#queue')
-  q.replaceChildren()
-  const {items}=await api('/handoffs')
-  if(!items.length) append(q,'article','暂无待处理工单')
-  for(const t of items){
-    const a=append(q,'article','')
-    append(a,'h3',(t.kind==='crisis'?'危机干预':'人工接管')+' · P'+t.priority)
-    append(a,'small',t.ticket_id)
-    const history=append(a,'details','')
-    append(history,'summary','查看脱敏对话')
-    const log=append(history,'div','')
-    history.ontoggle=async()=>{
-      if(!history.open)return
-      try{
-        const data=await api('/conversations/'+encodeURIComponent(t.conv_id)+'/messages')
-        log.replaceChildren()
-        for(const m of data.messages)append(log,'p',(m.role==='user'?'客户 · ':'客服 · ')+m.content)
-      }catch(e){log.textContent=e.message}
-    }
-    append(a,'p',t.summary)
-    if(t.revision_note) append(a,'p','修订意见 · '+t.revision_note)
-    const note=append(a,'input','')
-    note.placeholder='填写处理意见（修订时必填）'
-    for(const [decision,label] of [['revise','提交修订'],['accept','接管'],['reject','关闭误报']]){
-      append(a,'button',label).onclick=async()=>{
-        if(decision==='revise'&&!note.value.trim())return error(Error('请填写修订意见'))
-        if(!confirm('确认'+label+'？'))return
-        try{
-          await api('/handoffs/'+t.ticket_id+'/resolve',{decision,note:note.value.trim()})
-          await queue()
-        }catch(e){error(e)}
+const filter=$('#filters select'), term=$('#filters input'), list=$('#queue')
+const statusNames={pending:'待处理',accepted:'已接管',rejected:'已关闭'}
+let generation=0, nextPage=0, activeFilters
+function openTicket(id){
+  term.value=id
+  filter.value=''
+  tabs[1].click()
+  window.scrollTo(0,0)
+}
+function transcript(article,t){
+  const history=append(article,'details','')
+  append(history,'summary','查看脱敏对话')
+  const log=append(history,'div','','transcript')
+  const earlier=append(log,'button','加载更早消息')
+  let before
+  async function load(){
+    earlier.disabled=true
+    try{
+      const params=new URLSearchParams({limit:21})
+      if(before)params.set('before_id',before)
+      const {messages}=await api('/conversations/'+encodeURIComponent(t.conv_id)+'/messages?'+params)
+      const page=messages.slice(-20)
+      const anchor=earlier.nextElementSibling
+      const top=anchor?.getBoundingClientRect().top
+      const fragment=document.createDocumentFragment()
+      for(const m of page){
+        const line=append(fragment,'p',(m.role==='user'?'客户 · ':'客服 · ')+m.content)
+        if(m.run_id===t.run_id)line.className='related'
       }
+      earlier.after(fragment)
+      earlier.hidden=messages.length<=20
+      before=page[0]?.id
+      if(anchor)log.scrollTop+=anchor.getBoundingClientRect().top-top
+      else log.scrollTop=log.scrollHeight
+    }catch(e){error(e)}
+    finally{earlier.disabled=false}
+  }
+  earlier.onclick=load
+  history.ontoggle=()=>{if(history.open&&!before&&!earlier.disabled)load()}
+}
+function ticket(t){
+  const a=append(list,'article','')
+  const header=append(a,'h3',t.kind==='crisis'?'危机干预':'人工服务')
+  append(header,'span','P'+t.priority+' · '+statusNames[t.status],t.priority===1?'urgent':'')
+  append(a,'small',t.ticket_id+' · '+new Date(t.created_at).toLocaleString('zh-CN',{hour12:false}))
+  append(a,'p',t.summary)
+  if(t.revision_note)append(a,'p','修订意见 · '+t.revision_note)
+  transcript(a,t)
+  if(t.status!=='pending')return
+  const note=append(a,'input','')
+  note.placeholder='填写处理意见（修订时必填）'
+  note.setAttribute('aria-label','处理意见')
+  for(const [decision,label] of [['revise','提交修订'],['accept','接管'],['reject','关闭误报']]){
+    const btn=append(a,'button',label)
+    btn.onclick=async()=>{
+      if(decision==='revise'&&!note.value.trim())return error(Error('请填写修订意见'))
+      if(!confirm('确认'+label+'工单 '+t.ticket_id+'？'))return
+      const buttons=a.querySelectorAll(':scope > button')
+      buttons.forEach(el=>el.disabled=true)
+      try{
+        await api('/handoffs/'+t.ticket_id+'/resolve',{decision,note:note.value.trim()})
+        await queue()
+      }catch(e){error(e)}
+      finally{buttons.forEach(el=>el.disabled=false)}
     }
   }
 }
-bind('#refresh',queue)
+async function queue(more=false){
+  const id=++generation
+  if(!more){
+    activeFilters={status:filter.value,q:term.value.trim()}
+    nextPage=0
+    list.replaceChildren()
+  }
+  $('#more').hidden=true
+  const params=new URLSearchParams({...activeFilters,limit:11,offset:nextPage})
+  const {items}=await api('/handoffs?'+params)
+  if(id!==generation)return
+  if(!items.length&&!more)append(list,'article',activeFilters.q?'没有匹配工单，请更换关键词或重置筛选':activeFilters.status==='pending'?'暂无待处理工单':'暂无工单')
+  items.slice(0,10).forEach(ticket)
+  nextPage+=Math.min(items.length,10)
+  $('#more').hidden=items.length<=10
+}
+filter.onchange=()=>queue().catch(error)
+bind('#filters',()=>queue())
+bind('#refresh',()=>queue())
+bind('#more',()=>queue(true))
+bind('#clear',()=>{$('#filters').reset();return queue()})
 async function stats(){
   $('#count').textContent=(await api('/knowledge/stats')).total_chunks+' 个片段'
 }

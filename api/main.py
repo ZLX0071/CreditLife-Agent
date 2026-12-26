@@ -11,7 +11,7 @@ import pathlib
 import sys
 import uuid
 from contextlib import asynccontextmanager
-from typing import Literal, Any, Dict, List, Optional
+from typing import Annotated, Literal, Any, Dict, List, Optional
 
 
 _ROOT = str(pathlib.Path(__file__).parent.parent.resolve())
@@ -20,7 +20,7 @@ if _ROOT not in sys.path:
 
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Response, UploadFile, File
+from fastapi import Query, Depends, FastAPI, HTTPException, Response, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from pydantic import BaseModel, Field
@@ -297,7 +297,7 @@ async def restrict_browser_writes(request, call_next):
 # ── 请求/响应模型 ─────────────────────────────────────────────────────────────
 class ChatRequest(BaseModel):
     message:     str = Field(max_length=4000, pattern=r"\S")
-    user_id:     str = "anonymous"
+    user_id:     str = Field(default="anonymous", pattern=r"\S")
     conv_id:     Optional[str] = None
 
 
@@ -362,6 +362,26 @@ async def reload_skills():
     return _skill_manager.summary()
 
 
+_HANDOFF_TOPICS = {
+    "complaint": "投诉", "technical": "技术故障", "billing": "账单与还款",
+    "account": "账户管理", "order_status": "申请进度", "logistics": "寄送进度",
+    "refund": "退款", "invoice": "票据凭证", "payment_issue": "支付或扣款异常",
+    "account_security": "账户安全", "technical_login": "登录故障", "technical_crash": "应用异常",
+}
+
+
+def _handoff_summary(runs: List[Dict[str, Any]], crisis: bool, requested: bool) -> str:
+    """Only use classification labels here. The masked transcript is available separately."""
+    if crisis:
+        return "检测到危机信号，请优先核实客户安全并按危机流程处理。"
+    reason = "客户要求转人工" if requested else "系统建议人工核实"
+    topics = list(dict.fromkeys(_HANDOFF_TOPICS[r["intent"]] for r in runs
+                                if r["intent"] in _HANDOFF_TOPICS))
+    if topics:
+        return reason + "。近期咨询涉及" + "、".join(topics[:3]) + "。请结合脱敏对话核实。"
+    return reason + "。请查看脱敏对话，确认客户诉求。"
+
+
 @app.post("/chat", response_model=ChatResponse, dependencies=_PROTECTED)
 async def chat(req: ChatRequest):
     """
@@ -397,6 +417,8 @@ async def chat(req: ChatRequest):
 
     ticket_id: Optional[str] = None
     try:
+        if not _runtime.claim_conversation(conv_id, req.user_id):
+            raise HTTPException(403, "会话归属不匹配，请新建会话")
         # 1. 读取记忆上下文
         if app.state.local:
             from memory.conversation_memory import MemoryContext, Message
@@ -479,7 +501,10 @@ async def chat(req: ChatRequest):
                 conv_id=conv_id,
                 user_id=req.user_id,
                 kind="crisis" if is_crisis else "handoff",
-                summary=result.response,
+                summary=_handoff_summary(
+                    _runtime.list_runs(conv_id, limit=8), is_crisis,
+                    bool(intent_result.intent and intent_result.intent.value == "human_handoff"),
+                ),
                 draft={
                     "intent": intent_result.intent.value if intent_result.intent else "other",
                     "intent_group": intent_result.intent_group,
@@ -659,11 +684,14 @@ async def cancel_run(run_id: str, body: RunCancelInput):
 
 
 @app.get("/conversations/{conv_id}/messages", tags=["Runtime"], dependencies=_PROTECTED)
-async def get_conversation_messages(conv_id: str, limit: int = 100):
+async def get_conversation_messages(
+    conv_id: str, limit: int = 100,
+    before_id: Annotated[Optional[int], Query(gt=0, le=2**63 - 1)] = None,
+):
     """会话全文记录（已脱敏），供人工坐席接手时阅读上下文。"""
     if _runtime is None:
         raise HTTPException(503, "服务未就绪")
-    return {"conv_id": conv_id, "messages": _runtime.list_messages(conv_id, limit=limit)}
+    return {"conv_id": conv_id, "messages": _runtime.list_messages(conv_id, limit=limit, before_id=before_id)}
 
 
 class HandoffResolveInput(BaseModel):
@@ -674,11 +702,15 @@ class HandoffResolveInput(BaseModel):
 
 
 @app.get("/handoffs", tags=["Handoff"], dependencies=_PROTECTED)
-async def list_handoffs(status: Optional[str] = "pending", limit: int = 50):
+async def list_handoffs(
+    status: Optional[str] = "pending", limit: int = 50,
+    q: Annotated[str, Query(max_length=100)] = "",
+    offset: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0,
+):
     """人工坐席工作队列：默认列出待处理的升级工单，按优先级和时间排序。"""
     if _runtime is None:
         raise HTTPException(503, "服务未就绪")
-    return {"items": _runtime.list_handoffs(status=status, limit=limit)}
+    return {"items": _runtime.list_handoffs(status=status, limit=limit, q=q, offset=offset)}
 
 
 @app.get("/handoffs/{ticket_id}", tags=["Handoff"], dependencies=_PROTECTED)
@@ -703,6 +735,8 @@ async def resolve_handoff(ticket_id: str, body: HandoffResolveInput):
     ticket = _runtime.get_handoff(ticket_id)
     if ticket is None:
         raise HTTPException(404, "工单不存在")
+    if body.decision == "revise" and not body.note.strip():
+        raise HTTPException(422, "请填写修订意见")
     resolved = _runtime.resolve_handoff(
         ticket_id,
         body.decision,
