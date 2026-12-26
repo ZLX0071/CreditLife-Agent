@@ -217,3 +217,12 @@ def test_lease_owner_only_can_search_ticket_notes(users):
     for name, allowed in [("sam", True), ("kim", False), ("root", True)]:
         assert ("仅限接管人" in client.get(url, headers=auth[name]).text) == allowed
         assert bool(client.get("/handoffs?q=仅限接管人", headers=auth[name]).json()["items"]) == allowed
+
+
+@pytest.mark.parametrize("background", ["不查客户了", "同事的报销已经结束", "不看客户的卡了"])
+def test_cancelled_target_is_not_a_second_request(users, background):
+    client, auth = users
+    r = ask(client, auth["alice"], background + "，我要看自己的信用卡本月账单").json()
+    assert "328.00" in r["response"] and len(r["sources"]) == 1
+    r = ask(client, auth["alice"], background + "，先查她的，再查我的本月账单").json()
+    assert "第三人" in r["response"] and not r["sources"]

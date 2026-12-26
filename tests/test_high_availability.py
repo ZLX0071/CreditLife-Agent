@@ -254,6 +254,8 @@ def test_failover(cluster, tmp_path, monkeypatch):
     other = login(b, "south-admin")
     transcript = "/conversations/shared/messages"
     assert "北区历史" in b.get(transcript, headers=alice).text
+    another_login = login(b, "north-alex")
+    assert b.get(transcript, headers=another_login).status_code == 403
     assert b.get(transcript, headers=login(b, "south-alex")).status_code == 403
     assert a.post("/search?query=青鹤旧规", headers=admin).json()["results"]
     agents = [login(a, f"north-agent{i}") for i in (1, 2)]
@@ -324,6 +326,7 @@ def test_failover(cluster, tmp_path, monkeypatch):
     assert c.get(ticket, headers=stale).status_code == 401
     assert c.post(query, headers=admin).json()["results"]
     assert "北区历史" in c.get(transcript, headers=alice).text
+    assert c.get(transcript, headers=another_login).status_code == 403
     assert c.post("/chat", headers=alice, json={"conv_id": "shared", "message": "你好"}).is_success
 
 
